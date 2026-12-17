@@ -1,1 +1,155 @@
-﻿// TODO(agent-ui)
+﻿//! Git-Ansicht: Status, Diff, Commit, Push/Pull, Log, Repo auf GitHub erstellen.
+use crate::git::ops::{FileEntry, GitStatus, LogEntry};
+use crate::ui::theme;
+use egui::RichText;
+
+#[derive(Default)]
+pub struct GitViewState {
+    pub status: Option<GitStatus>,
+    pub log: Vec<LogEntry>,
+    pub diff: String,
+    pub diff_title: String,
+    pub message: String,
+    pub info: String,
+    pub busy: bool,
+    pub not_repo: bool,
+    pub create_open: bool,
+    pub repo_name: String,
+    pub repo_desc: String,
+    pub repo_public: bool,
+}
+
+pub enum GitAction {
+    Refresh,
+    Stage(String),
+    Unstage(String),
+    StageAll,
+    Discard(String),
+    ShowDiff { path: String, staged: bool },
+    Commit(String),
+    GenerateMessage,
+    Push,
+    Pull,
+    Init,
+    CreateRepo { name: String, desc: String, public: bool },
+}
+
+fn status_char(f: &FileEntry, staged: bool) -> char {
+    if f.untracked { '?' } else if staged { f.index_status } else { f.worktree_status }
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
+    let mut a = Vec::new();
+    let p = theme::pal_ui(ui);
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Git").family(theme::serif()).size(24.0));
+        if st.busy { ui.spinner(); }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Repo auf GitHub erstellen").clicked() { st.create_open = true; }
+            if ui.button("↻").clicked() { a.push(GitAction::Refresh); }
+        });
+    });
+    if !st.info.is_empty() { ui.label(RichText::new(&st.info).color(p.dim)); }
+
+    if st.not_repo {
+        ui.add_space(12.0);
+        ui.label("Dieser Ordner ist noch kein Git-Repository.");
+        if theme::primary_button(ui, "git init").clicked() { a.push(GitAction::Init); }
+    }
+
+    if let Some(s) = &st.status {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("⎇ {}", s.branch.as_deref().unwrap_or("(detached)"))).strong());
+            if s.ahead > 0 || s.behind > 0 { ui.label(format!("↑{} ↓{}", s.ahead, s.behind)); }
+            if ui.button("Pull").clicked() { a.push(GitAction::Pull); }
+            if ui.button("Push").clicked() { a.push(GitAction::Push); }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("git_files").max_height(240.0).show(ui, |ui| {
+            let staged: Vec<&FileEntry> = s.staged().collect();
+            let unstaged: Vec<&FileEntry> = s.unstaged().chain(s.untracked()).collect();
+            ui.horizontal(|ui| {
+                ui.strong(format!("Gestaged ({})", staged.len()));
+            });
+            for f in &staged {
+                ui.horizontal(|ui| {
+                    if ui.small_button("−").on_hover_text("Unstage").clicked() { a.push(GitAction::Unstage(f.path.clone())); }
+                    ui.monospace(status_char(f, true).to_string());
+                    if ui.link(&f.path).clicked() { a.push(GitAction::ShowDiff { path: f.path.clone(), staged: true }); }
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.strong(format!("Änderungen ({})", unstaged.len()));
+                if ui.small_button("Alle stagen").clicked() { a.push(GitAction::StageAll); }
+            });
+            for f in &unstaged {
+                ui.horizontal(|ui| {
+                    if ui.small_button("+").on_hover_text("Stage").clicked() { a.push(GitAction::Stage(f.path.clone())); }
+                    if !f.untracked && ui.small_button("↺").on_hover_text("Änderungen verwerfen").clicked() { a.push(GitAction::Discard(f.path.clone())); }
+                    ui.monospace(status_char(f, false).to_string());
+                    if ui.link(&f.path).clicked() { a.push(GitAction::ShowDiff { path: f.path.clone(), staged: false }); }
+                });
+            }
+        });
+        ui.separator();
+        theme::card_frame(p).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut st.message).hint_text("Commit-Nachricht").desired_rows(3).desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                if ui.button("✨ Mit Claude generieren").clicked() { a.push(GitAction::GenerateMessage); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::primary_button(ui, "Commit").clicked() && !st.message.trim().is_empty() {
+                        a.push(GitAction::Commit(st.message.trim().to_string()));
+                    }
+                });
+            });
+        });
+        if !st.diff.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(&st.diff_title).strong());
+            egui::ScrollArea::both().id_salt("git_diff").max_height(300.0).show(ui, |ui| {
+                for line in st.diff.lines().take(2000) {
+                    let (c, bg) = if line.starts_with('+') && !line.starts_with("+++") { (p.green, p.green_bg) }
+                        else if line.starts_with('-') && !line.starts_with("---") { (p.red, p.red_bg) }
+                        else if line.starts_with("@@") { (p.accent, egui::Color32::TRANSPARENT) }
+                        else { (p.text, egui::Color32::TRANSPARENT) };
+                    ui.label(RichText::new(line).monospace().color(c).background_color(bg));
+                }
+            });
+        }
+        ui.add_space(8.0);
+        ui.strong("Verlauf");
+        egui::ScrollArea::vertical().id_salt("git_log").show_rows(ui, 18.0, st.log.len(), |ui, range| {
+            for e in &st.log[range] {
+                ui.horizontal(|ui| {
+                    ui.monospace(RichText::new(&e.short_hash).color(p.accent));
+                    ui.label(&e.subject);
+                    ui.label(RichText::new(format!("{} · {}", e.author, e.date)).color(p.dim).small());
+                });
+            }
+        });
+    }
+
+    if st.create_open {
+        let mut open = true;
+        egui::Window::new("Repo auf GitHub erstellen").open(&mut open).collapsible(false).show(ui.ctx(), |ui| {
+            ui.label("Name");
+            ui.text_edit_singleline(&mut st.repo_name);
+            ui.label("Beschreibung");
+            ui.text_edit_singleline(&mut st.repo_desc);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut st.repo_public, true, "Öffentlich");
+                ui.selectable_value(&mut st.repo_public, false, "Privat");
+            });
+            if theme::primary_button(ui, "Erstellen & pushen").clicked() && !st.repo_name.trim().is_empty() {
+                a.push(GitAction::CreateRepo { name: st.repo_name.trim().to_string(), desc: st.repo_desc.clone(), public: st.repo_public });
+                st.create_open = false;
+            }
+        });
+        if !open { st.create_open = false; }
+    }
+    a
+}
+
+// change 001 - Git-Ansicht mit Status, Diff, Commit, Verlauf und Repo-Erstellung

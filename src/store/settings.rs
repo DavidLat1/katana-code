@@ -1,1 +1,183 @@
-﻿// TODO(agent-store)
+//! Einstellungen + sichere API-Key-Ablage.
+//! Basisverzeichnis: env `KATANA_DATA_DIR` oder `dirs::config_dir()/KatanaCode`.
+use crate::core::{BackendKind, PermissionMode};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const KEYRING_SERVICE: &str = "KatanaCode";
+const KEYRING_USER: &str = "anthropic-api-key";
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Theme { Dark, Light }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: Theme,
+    pub font_size: f32,
+    pub default_model: String,
+    pub default_backend: BackendKind,
+    pub default_permission_mode: PermissionMode,
+    pub recent_projects: Vec<PathBuf>,
+    pub claude_cli_path: Option<PathBuf>,
+    pub window_width: f32,
+    pub window_height: f32,
+    /// Platzhalter: Aktion -> Tastenkuerzel (z.B. "new_session" -> "Ctrl+N").
+    pub hotkeys: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Dark,
+            font_size: 14.0,
+            default_model: "sonnet".into(),
+            default_backend: BackendKind::Cli,
+            default_permission_mode: PermissionMode::Default,
+            recent_projects: Vec::new(),
+            claude_cli_path: None,
+            window_width: 1280.0,
+            window_height: 800.0,
+            hotkeys: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Basisverzeichnis der App-Daten.
+pub fn base_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("KATANA_DATA_DIR") {
+        return PathBuf::from(p);
+    }
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("KatanaCode")
+}
+
+/// Atomares Schreiben: tmp-Datei im selben Ordner, dann rename.
+pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&tmp, data)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Settings { Self::load_from(&base_dir()) }
+    pub fn save(&self) -> anyhow::Result<()> { self.save_to(&base_dir()) }
+
+    /// Fehlende/defekte Datei -> Defaults.
+    pub fn load_from(base: &Path) -> Settings {
+        std::fs::read(base.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, base: &Path) -> anyhow::Result<()> {
+        atomic_write(&base.join("settings.json"), &serde_json::to_vec_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Projekt nach vorn in die Liste der zuletzt genutzten (max. 20, ohne Duplikate).
+    pub fn add_recent_project(&mut self, p: &Path) {
+        self.recent_projects.retain(|x| x != p);
+        self.recent_projects.insert(0, p.to_path_buf());
+        self.recent_projects.truncate(20);
+    }
+}
+
+// ---------------- API-Key ----------------
+// Primaer: Windows Credential Manager (keyring). Fallback (z.B. kein Keyring-Dienst):
+// Datei `apikey.txt` im Basisverzeichnis - Klartext, unverschluesselt - nur Notloesung.
+// Ist `KATANA_DATA_DIR` gesetzt (Tests), wird nur die Fallback-Datei benutzt.
+
+fn fallback_path() -> PathBuf { base_dir().join("apikey.txt") }
+fn use_keyring() -> bool { std::env::var_os("KATANA_DATA_DIR").is_none() }
+
+pub fn get_api_key() -> Option<String> {
+    if use_keyring() {
+        if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+            if let Ok(k) = e.get_password() {
+                if !k.is_empty() { return Some(k); }
+            }
+        }
+    }
+    std::fs::read_to_string(fallback_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn set_api_key(key: &str) -> anyhow::Result<()> {
+    let key = key.trim();
+    if use_keyring() {
+        if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+            if e.set_password(key).is_ok() {
+                let _ = std::fs::remove_file(fallback_path());
+                return Ok(());
+            }
+        }
+    }
+    atomic_write(&fallback_path(), key.as_bytes())?;
+    Ok(())
+}
+
+pub fn delete_api_key() -> anyhow::Result<()> {
+    if use_keyring() {
+        if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+            let _ = e.delete_credential();
+        }
+    }
+    let _ = std::fs::remove_file(fallback_path());
+    Ok(())
+}
+
+/// Ist die Claude CLI eingeloggt? Prueft nur die Existenz der Credentials-Datei (Inhalt wird nie gelesen).
+pub fn claude_cli_logged_in() -> bool {
+    claude_home().join(".credentials.json").is_file()
+}
+
+/// `~/.claude` (env `KATANA_CLAUDE_DIR` ueberschreibt, fuer Tests).
+pub fn claude_home() -> PathBuf {
+    if let Some(p) = std::env::var_os("KATANA_CLAUDE_DIR") {
+        return PathBuf::from(p);
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".claude")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let p = std::env::temp_dir().join(format!("kt-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn roundtrip_and_defaults() {
+        let d = tmp();
+        assert_eq!(Settings::load_from(&d).font_size, 14.0);
+        let mut s = Settings::default();
+        s.theme = Theme::Light;
+        s.add_recent_project(Path::new("a"));
+        s.add_recent_project(Path::new("b"));
+        s.add_recent_project(Path::new("a"));
+        s.save_to(&d).unwrap();
+        let l = Settings::load_from(&d);
+        assert_eq!(l.theme, Theme::Light);
+        assert_eq!(l.recent_projects, vec![PathBuf::from("a"), PathBuf::from("b")]);
+        // partielle JSON ok
+        std::fs::write(d.join("settings.json"), r#"{"font_size": 20.0}"#).unwrap();
+        assert_eq!(Settings::load_from(&d).font_size, 20.0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+// change 001 - Settings, atomic_write, API-Key via keyring mit Datei-Fallback, CLI-Login-Erkennung

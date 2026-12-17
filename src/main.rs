@@ -1,17 +1,363 @@
-﻿mod backend;
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod backend;
 mod core;
 mod git;
 mod store;
 mod ui;
 
+use crate::core::*;
+use crate::git::{ops, repo};
+use crate::store::{sessions::Store, settings::{self, Settings}};
+use crate::ui::{chat, git_panel, input, settings_view, sidebar, theme};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
 fn main() -> eframe::Result {
-    let opts = eframe::NativeOptions::default();
-    eframe::run_native("Katana Code", opts, Box::new(|_cc| Ok(Box::new(App))))
+    let s = Settings::load();
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([s.window_width.max(900.0), s.window_height.max(600.0)])
+            .with_title("Katana Code"),
+        ..Default::default()
+    };
+    eframe::run_native("Katana Code", opts, Box::new(|cc| Ok(Box::new(App::new(cc, s)))))
 }
 
-struct App;
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| { ui.heading("Katana Code"); });
+/// Eine geöffnete Session samt (optional) laufendem Backend.
+struct Live {
+    rec: SessionRecord,
+    rx: Option<Receiver<UiEvent>>,
+    tx: Sender<UiEvent>,
+    handle: Option<BackendHandle>,
+    running: bool,
+    perm: Option<chat::PermissionView>,
+    slash: Vec<String>,
+    dirty: bool,
+}
+
+enum GitMsg {
+    Refreshed(Box<Result<(ops::GitStatus, Vec<ops::LogEntry>), String>>),
+    Diff(String, String),
+    Info(String),
+    Message(String),
+}
+
+struct App {
+    rt: tokio::runtime::Runtime,
+    settings: Settings,
+    store: Store,
+    live: Vec<Live>,
+    active: Option<usize>,
+    side: sidebar::SidebarState,
+    chat: chat::ChatState,
+    input: input::InputState,
+    set_view: settings_view::SettingsState,
+    git: git_panel::GitViewState,
+    git_tx: Sender<GitMsg>,
+    git_rx: Receiver<GitMsg>,
+    ctx: egui::Context,
+    last_save: std::time::Instant,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+        theme::apply(&cc.egui_ctx, settings.theme == settings::Theme::Dark, settings.font_size);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
+        let (git_tx, git_rx) = channel();
+        let mut app = App {
+            rt, store: Store::open_default(), live: vec![], active: None,
+            side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
+            set_view: Default::default(), git: git_panel::GitViewState { repo_public: true, ..Default::default() },
+            git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings,
+        };
+        app.set_view.has_key = Some(settings::get_api_key().is_some());
+        app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
+        app.new_session();
+        app
+    }
+
+    fn cwd(&self) -> PathBuf {
+        self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.cfg.cwd.clone())
+            .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn new_session(&mut self) {
+        let cwd = self.settings.recent_projects.first().cloned().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let cfg = SessionConfig {
+            backend: self.settings.default_backend.clone(), model: self.settings.default_model.clone(), cwd,
+            permission_mode: self.settings.default_permission_mode.clone(), system_prompt_append: None, resume_id: None,
+        };
+        let (tx, rx) = channel();
+        self.live.push(Live { rec: crate::store::sessions::new_record(cfg), rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false });
+        self.active = Some(self.live.len() - 1);
+        self.git.status = None;
+    }
+
+    fn open_saved(&mut self, id: &str) {
+        if let Some(i) = self.live.iter().position(|l| l.rec.id == id) { self.active = Some(i); return; }
+        let rec = self.store.load(id).or_else(|_| crate::store::sessions::import_cli(id));
+        match rec {
+            Ok(mut rec) => {
+                if rec.cli_session_id.is_none() { rec.cli_session_id = Some(id.to_string()); }
+                let (tx, rx) = channel();
+                self.live.push(Live { rec, rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false });
+                self.active = Some(self.live.len() - 1);
+            }
+            Err(e) => self.git.info = format!("Session konnte nicht geladen werden: {e}"),
+        }
+    }
+
+    fn start_backend(&mut self, idx: usize) -> Result<(), String> {
+        let repaint: RepaintFn = { let c = self.ctx.clone(); Arc::new(move || c.request_repaint()) };
+        let l = &mut self.live[idx];
+        let mut cfg = l.rec.cfg.clone();
+        if cfg.resume_id.is_none() { cfg.resume_id = l.rec.cli_session_id.clone(); }
+        let h = match cfg.backend {
+            BackendKind::Cli => backend::cli::spawn(cfg, l.tx.clone(), repaint, self.rt.handle()),
+            BackendKind::Api => {
+                let key = settings::get_api_key().ok_or("Kein API-Key gespeichert – bitte unter Einstellungen hinterlegen.")?;
+                backend::api::spawn(cfg, key, l.tx.clone(), repaint, self.rt.handle())
+            }
+        };
+        l.handle = Some(h);
+        Ok(())
+    }
+
+    fn send(&mut self, text: String) {
+        let Some(idx) = self.active else { return };
+        // Lokale Slash-Befehle
+        let lower = text.to_lowercase();
+        if lower == "/git" { self.side.view = sidebar::View::Git; self.refresh_git(); return; }
+        if lower == "/create_repo" { self.side.view = sidebar::View::Git; self.git.create_open = true;
+            self.git.repo_name = repo::sanitize_repo_name(&self.cwd().file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+            self.refresh_git(); return; }
+        if lower == "/clear" { let l = &mut self.live[idx]; l.rec.blocks.clear(); self.chat.reset(); l.dirty = true; return; }
+        if let Some(m) = lower.strip_prefix("/model ") { self.live[idx].rec.cfg.model = m.trim().to_string(); self.restart(idx); return; }
+        if self.live[idx].handle.is_none() {
+            if let Err(e) = self.start_backend(idx) { self.live[idx].rec.blocks.push(Block::Error(e)); return; }
+        }
+        let l = &mut self.live[idx];
+        l.rec.blocks.push(Block::User(text.clone()));
+        crate::store::sessions::auto_title(&mut l.rec);
+        l.running = true; l.dirty = true;
+        if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::UserMessage(text)); }
+    }
+
+    fn restart(&mut self, idx: usize) {
+        let l = &mut self.live[idx];
+        if let Some(h) = l.handle.take() { let _ = h.cmd_tx.send(BackendCmd::Shutdown); }
+        l.running = false; l.dirty = true;
+    }
+
+    fn poll_backend(&mut self) {
+        for l in &mut self.live {
+            let Some(rx) = &l.rx else { continue };
+            while let Ok(ev) = rx.try_recv() {
+                l.dirty = true;
+                match ev {
+                    UiEvent::SessionInit { session_id, slash_commands, .. } => { l.rec.cli_session_id = Some(session_id); l.slash = slash_commands; }
+                    UiEvent::TextDelta(t) => match l.rec.blocks.last_mut() { Some(Block::Assistant(s)) => s.push_str(&t), _ => l.rec.blocks.push(Block::Assistant(t)) },
+                    UiEvent::ThinkingDelta(t) => match l.rec.blocks.last_mut() { Some(Block::Thinking(s)) => s.push_str(&t), _ => l.rec.blocks.push(Block::Thinking(t)) },
+                    UiEvent::ToolUse { id, name, input } => l.rec.blocks.push(Block::Tool { id, name, input, output: None, is_error: false }),
+                    UiEvent::ToolResult { id, output, is_error } => {
+                        for b in l.rec.blocks.iter_mut().rev() {
+                            if let Block::Tool { id: tid, output: o, is_error: e, .. } = b { if *tid == id { *o = Some(output); *e = is_error; break; } }
+                        }
+                    }
+                    UiEvent::PermissionRequest { id, tool, input } => l.perm = Some(chat::PermissionView { id, tool, input }),
+                    UiEvent::TurnDone { cost_usd, .. } => { l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); }
+                    UiEvent::Error(e) => { l.rec.blocks.push(Block::Error(e)); l.running = false; }
+                    UiEvent::Closed => { l.running = false; l.handle = None; }
+                }
+            }
+        }
+    }
+
+    fn autosave(&mut self) {
+        if self.last_save.elapsed().as_secs() < 2 { return; }
+        self.last_save = std::time::Instant::now();
+        for l in &mut self.live {
+            if l.dirty && !l.rec.blocks.is_empty() && !l.running {
+                l.rec.updated_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                if self.store.save(&l.rec).is_ok() { l.dirty = false; }
+            }
+        }
+    }
+
+    // ---------- Git (Threads, Ergebnis über Kanal) ----------
+    fn refresh_git(&mut self) {
+        let cwd = self.cwd(); let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+        self.git.busy = true;
+        std::thread::spawn(move || {
+            let r = if !ops::is_repo(&cwd) { Err("NOT_REPO".to_string()) } else {
+                ops::status(&cwd).map_err(|e| e.to_string()).map(|s| (s, ops::log(&cwd, 50).unwrap_or_default()))
+            };
+            let _ = tx.send(GitMsg::Refreshed(Box::new(r))); ctx.request_repaint();
+        });
+    }
+
+    fn git_op<F: FnOnce(&std::path::Path) -> anyhow::Result<String> + Send + 'static>(&mut self, f: F) {
+        let cwd = self.cwd(); let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+        self.git.busy = true;
+        std::thread::spawn(move || {
+            let m = match f(&cwd) { Ok(s) => s, Err(e) => format!("Fehler: {e}") };
+            let _ = tx.send(GitMsg::Info(m));
+            if let Ok(s) = ops::status(&cwd) { let _ = tx.send(GitMsg::Refreshed(Box::new(Ok((s, ops::log(&cwd, 50).unwrap_or_default()))))); }
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_git(&mut self, a: git_panel::GitAction) {
+        use git_panel::GitAction as G;
+        match a {
+            G::Refresh => self.refresh_git(),
+            G::Stage(p) => self.git_op(move |c| ops::stage(c, &p).map(|_| String::new())),
+            G::Unstage(p) => self.git_op(move |c| ops::unstage(c, &p).map(|_| String::new())),
+            G::StageAll => self.git_op(|c| ops::stage_all(c).map(|_| String::new())),
+            G::Discard(p) => self.git_op(move |c| ops::discard(c, &p).map(|_| format!("{p} zurückgesetzt"))),
+            G::Commit(m) => { self.git.message.clear(); self.git_op(move |c| ops::commit(c, &m, false)) }
+            G::Push => self.git_op(|c| ops::push(c)),
+            G::Pull => self.git_op(|c| ops::pull(c)),
+            G::Init => self.git_op(|c| ops::init(c).map(|_| "Repository initialisiert".into())),
+            G::CreateRepo { name, desc, public } => self.git_op(move |c| {
+                let v = if public { repo::Visibility::Public } else { repo::Visibility::Private };
+                repo::create_repo(c, &name, v, &desc).map(|u| format!("Repo erstellt: {u}"))
+            }),
+            G::ShowDiff { path, staged } => {
+                let cwd = self.cwd(); let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let d = ops::diff(&cwd, &ops::DiffTarget::File { path: path.clone(), staged }).unwrap_or_else(|e| e.to_string());
+                    let _ = tx.send(GitMsg::Diff(path, d)); ctx.request_repaint();
+                });
+            }
+            G::GenerateMessage => {
+                let cwd = self.cwd(); let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+                self.git.busy = true;
+                std::thread::spawn(move || {
+                    let r = (|| -> anyhow::Result<String> {
+                        use std::io::Write;
+                        let c = ops::suggest_commit_message_context(&cwd)?;
+                        let mut ch = ops::command("claude", &cwd).args(["-p", "--model", "haiku"])
+                            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+                        let prompt = format!("Schreibe eine kurze Git-Commit-Nachricht (Betreff max. 72 Zeichen, optional kurzer Body) für diese Änderungen. Antworte nur mit der Nachricht.\n\n{c}");
+                        ch.stdin.take().unwrap().write_all(prompt.as_bytes())?;
+                        let o = ch.wait_with_output()?;
+                        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    })();
+                    let _ = tx.send(match r { Ok(m) => GitMsg::Message(m), Err(e) => GitMsg::Info(format!("Fehler: {e}")) });
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn poll_git(&mut self) {
+        while let Ok(m) = self.git_rx.try_recv() {
+            self.git.busy = false;
+            match m {
+                GitMsg::Refreshed(r) => match *r {
+                    Ok((s, l)) => { self.git.status = Some(s); self.git.log = l; self.git.not_repo = false; }
+                    Err(e) => { self.git.status = None; self.git.not_repo = e == "NOT_REPO"; if !self.git.not_repo { self.git.info = e; } }
+                },
+                GitMsg::Diff(t, d) => { self.git.diff_title = t; self.git.diff = d; }
+                GitMsg::Info(i) => if !i.is_empty() { self.git.info = i },
+                GitMsg::Message(m) => self.git.message = m,
+            }
+        }
     }
 }
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        self.poll_backend();
+        self.poll_git();
+        self.autosave();
+
+        // Sidebar-Daten (nur Metadaten, günstig)
+        let mut items: Vec<sidebar::SessionItem> = self.store.list_index().into_iter()
+            .filter(|e| !self.live.iter().any(|l| l.rec.id == e.id))
+            .map(|e| sidebar::SessionItem { id: e.id, title: e.title, project: e.cwd.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), updated_unix: e.updated_unix, running: false, cost_usd: e.cost_usd })
+            .collect();
+        for l in &self.live {
+            if l.rec.blocks.is_empty() && !l.running { continue; }
+            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), project: l.rec.cfg.cwd.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), updated_unix: l.rec.updated_unix, running: l.running, cost_usd: l.rec.total_cost_usd });
+        }
+        let active_id = self.active.map(|i| self.live[i].rec.id.clone());
+
+        let p = theme::pal_ui(ui);
+        let mut side_actions = vec![];
+        egui::Panel::left("sidebar").exact_size(270.0).resizable(false)
+            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(8.0))
+            .show_inside(ui, |ui| { side_actions = sidebar::show(ui, &mut self.side, &items, active_id.as_deref()); });
+        for a in side_actions {
+            match a {
+                sidebar::SidebarAction::NewSession => { self.new_session(); self.side.view = sidebar::View::Chat; }
+                sidebar::SidebarAction::Select(id) => { self.open_saved(&id); self.side.view = sidebar::View::Chat; }
+                sidebar::SidebarAction::Rename(id, t) => { let _ = self.store.rename(&id, &t); if let Some(l) = self.live.iter_mut().find(|l| l.rec.id == id) { l.rec.title = t; } }
+                sidebar::SidebarAction::Delete(id) => { let _ = self.store.delete(&id); if let Some(i) = self.live.iter().position(|l| l.rec.id == id) { self.restart(i); self.live.remove(i); self.active = None; } }
+                sidebar::SidebarAction::SwitchView(v) => { self.side.view = v; if v == sidebar::View::Git { self.refresh_git(); } }
+            }
+        }
+        if self.active.map_or(true, |i| i >= self.live.len()) { if self.live.is_empty() { self.new_session(); } else { self.active = Some(0); } }
+        let idx = self.active.unwrap();
+
+        let mut input_actions = vec![];
+        let mut chat_actions = vec![];
+        let mut git_actions = vec![];
+        let mut set_actions = vec![];
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(24, 8))).show_inside(ui, |ui| {
+            match self.side.view {
+                sidebar::View::Chat => {
+                    let l = &self.live[idx];
+                    egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 8))).show_inside(ui, |ui| {
+                        input_actions = input::show(ui, &mut self.input, &l.slash, l.running, &l.rec.cfg.model, &l.rec.cfg.backend, &l.rec.cfg.permission_mode);
+                    });
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                        self.chat.set_session(&l.rec.id);
+                        self.chat.font_size = self.settings.font_size;
+                        chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perm.as_ref());
+                    });
+                }
+                sidebar::View::Git => egui::ScrollArea::vertical().show(ui, |ui| { git_actions = git_panel::show(ui, &mut self.git); }).inner,
+                sidebar::View::Settings => egui::ScrollArea::vertical().show(ui, |ui| { set_actions = settings_view::show(ui, &mut self.set_view, &mut self.settings); }).inner,
+            }
+        });
+
+        for a in chat_actions { if let chat::ChatAction::Permission { id, allow } = a {
+            let l = &mut self.live[idx]; l.perm = None;
+            if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::PermissionAnswer { id, allow }); }
+        } }
+        for a in input_actions {
+            match a {
+                input::InputAction::Send(t) => self.send(t),
+                input::InputAction::Stop => { let l = &mut self.live[idx]; if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::Interrupt); } l.running = false; }
+                input::InputAction::SetModel(m) => { self.live[idx].rec.cfg.model = m.clone(); self.settings.default_model = m; self.restart(idx); }
+                input::InputAction::SetBackend(b) => { self.live[idx].rec.cfg.backend = b.clone(); self.settings.default_backend = b; self.restart(idx); }
+                input::InputAction::SetPermission(m) => { self.live[idx].rec.cfg.permission_mode = m.clone(); self.settings.default_permission_mode = m; self.restart(idx); }
+            }
+        }
+        for a in git_actions { self.handle_git(a); }
+        for a in set_actions {
+            match a {
+                settings_view::SettingsAction::SaveApiKey(k) => { self.set_view.status = match settings::set_api_key(&k) { Ok(_) => "API-Key gespeichert.".into(), Err(e) => format!("Fehler: {e}") }; self.set_view.has_key = Some(settings::get_api_key().is_some()); }
+                settings_view::SettingsAction::DeleteApiKey => { let _ = settings::delete_api_key(); self.set_view.has_key = Some(false); }
+                settings_view::SettingsAction::Changed => { theme::apply(ui.ctx(), self.settings.theme == settings::Theme::Dark, self.settings.font_size); let _ = self.settings.save(); }
+                settings_view::SettingsAction::CheckGh => { let g = repo::gh_auth_status(); self.set_view.gh_info = Some(g.message); }
+            }
+        }
+        // Repaint nur während Arbeit nötig (Events lösen selbst Repaints aus)
+        if self.live.iter().any(|l| l.running) { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
+    }
+
+    fn on_exit(&mut self) {
+        for l in &mut self.live {
+            if let Some(h) = l.handle.take() { let _ = h.cmd_tx.send(BackendCmd::Shutdown); }
+            if !l.rec.blocks.is_empty() { let _ = self.store.save(&l.rec); }
+        }
+        let _ = self.settings.save();
+    }
+}
+
+// change 001 - Grundgeruest: eframe 0.38 Trait-Methode ui statt update
+// change 002 - Hauptanwendung: Sessions, Backends, Git, Einstellungen verdrahtet

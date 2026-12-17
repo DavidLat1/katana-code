@@ -1,1 +1,572 @@
-﻿// TODO(agent-ui)
+﻿//! Chat-Ansicht: virtualisierte Nachrichtenliste mit gecachtem Markdown, Tool-Karten, Diff, Thinking, Permission-Karte.
+use super::theme::{self, pal_ui, Palette};
+use crate::core::Block;
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Color32, FontFamily, FontId, RichText, Sense, Stroke, UiBuilder, Vec2, WidgetText};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Offene Berechtigungsanfrage (aus UiEvent::PermissionRequest).
+#[derive(Clone, Debug)]
+pub struct PermissionView {
+    pub id: String,
+    pub tool: String,
+    pub input: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatAction {
+    Permission { id: String, allow: bool },
+}
+
+// ---------------------------------------------------------------- Markdown
+
+enum Node {
+    Text(Arc<LayoutJob>),
+    Quote(Arc<LayoutJob>),
+    Code { lang: String, text: String },
+    Rule,
+}
+
+struct MdEntry {
+    len: usize,
+    key: (bool, i32),
+    nodes: Vec<Node>,
+}
+
+fn fmt(p: &Palette, size: f32) -> TextFormat {
+    TextFormat { font_id: FontId::new(size, FontFamily::Proportional), color: p.text, ..Default::default() }
+}
+
+fn push_inline(job: &mut LayoutJob, src: &str, base: &TextFormat, p: &Palette, size: f32) {
+    let b = src.as_bytes();
+    let (mut i, mut start) = (0usize, 0usize);
+    let flush = |job: &mut LayoutJob, from: usize, to: usize| {
+        if to > from { job.append(&src[from..to], 0.0, base.clone()); }
+    };
+    while i < b.len() {
+        match b[i] {
+            b'`' => {
+                if let Some(e) = src[i + 1..].find('`') {
+                    flush(job, start, i);
+                    let mut f = base.clone();
+                    f.font_id = FontId::new(size * 0.92, FontFamily::Monospace);
+                    f.background = p.code_bg;
+                    f.color = p.accent;
+                    job.append(&src[i + 1..i + 1 + e], 0.0, f);
+                    i += e + 2;
+                    start = i;
+                    continue;
+                }
+            }
+            b'*' if src[i..].starts_with("**") => {
+                if let Some(e) = src[i + 2..].find("**") {
+                    if e > 0 {
+                        flush(job, start, i);
+                        let mut f = base.clone();
+                        f.font_id = FontId::new(base.font_id.size, theme::bold());
+                        job.append(&src[i + 2..i + 2 + e], 0.0, f);
+                        i += e + 4;
+                        start = i;
+                        continue;
+                    }
+                }
+            }
+            b'*' | b'_' if i + 1 < b.len() && b[i + 1] != b' ' && b[i + 1] != b[i] => {
+                let m = b[i] as char;
+                let prev_ok = i == 0 || !(b[i - 1] as char).is_alphanumeric();
+                if prev_ok {
+                    if let Some(e) = src[i + 1..].find(m) {
+                        if e > 0 && !src[i + 1..i + 1 + e].contains('\n') {
+                            flush(job, start, i);
+                            let mut f = base.clone();
+                            f.italics = true;
+                            job.append(&src[i + 1..i + 1 + e], 0.0, f);
+                            i += e + 2;
+                            start = i;
+                            continue;
+                        }
+                    }
+                }
+            }
+            b'[' => {
+                if let Some(e) = src[i + 1..].find("](") {
+                    if let Some(e2) = src[i + 1 + e + 2..].find(')') {
+                        flush(job, start, i);
+                        let mut f = base.clone();
+                        f.color = p.accent;
+                        f.underline = Stroke::new(1.0, p.accent);
+                        job.append(&src[i + 1..i + 1 + e], 0.0, f);
+                        i += e + 2 + 1 + e2 + 1;
+                        start = i;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+        while i < b.len() && !src.is_char_boundary(i) { i += 1; }
+    }
+    flush(job, start, b.len());
+}
+
+fn new_job() -> LayoutJob {
+    let mut j = LayoutJob::default();
+    j.wrap.max_width = f32::INFINITY;
+    j
+}
+
+fn parse_md(src: &str, p: &Palette, size: f32) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    let mut para: Vec<&str> = Vec::new();
+    let base = fmt(p, size);
+    let flush_para = |para: &mut Vec<&str>, nodes: &mut Vec<Node>| {
+        if para.is_empty() { return; }
+        let mut j = new_job();
+        for (n, l) in para.iter().enumerate() {
+            if n > 0 { j.append("\n", 0.0, base.clone()); }
+            push_inline(&mut j, l, &base, p, size);
+        }
+        nodes.push(Node::Text(Arc::new(j)));
+        para.clear();
+    };
+    let mut lines = src.lines().peekable();
+    while let Some(line) = lines.next() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("```") {
+            flush_para(&mut para, &mut nodes);
+            let lang = rest.trim().to_owned();
+            let mut code = String::new();
+            for l in lines.by_ref() {
+                if l.trim_start().starts_with("```") { break; }
+                if !code.is_empty() { code.push('\n'); }
+                code.push_str(l);
+            }
+            nodes.push(Node::Code { lang, text: code });
+        } else if t.is_empty() {
+            flush_para(&mut para, &mut nodes);
+        } else if t.starts_with("---") && t.chars().all(|c| c == '-') || t == "***" {
+            flush_para(&mut para, &mut nodes);
+            nodes.push(Node::Rule);
+        } else if t.starts_with('#') {
+            flush_para(&mut para, &mut nodes);
+            let lvl = t.chars().take_while(|c| *c == '#').count().min(6);
+            let txt = t[lvl..].trim();
+            let sz = size * match lvl { 1 => 1.5, 2 => 1.3, 3 => 1.15, _ => 1.05 };
+            let mut j = new_job();
+            let mut f = base.clone();
+            f.font_id = FontId::new(sz, if lvl <= 2 { theme::serif() } else { theme::bold() });
+            push_inline(&mut j, txt, &f, p, sz);
+            nodes.push(Node::Text(Arc::new(j)));
+        } else if t.starts_with('|') {
+            flush_para(&mut para, &mut nodes);
+            let mut tbl = String::from(line);
+            while let Some(n) = lines.peek() {
+                if n.trim_start().starts_with('|') { tbl.push('\n'); tbl.push_str(n); lines.next(); } else { break; }
+            }
+            nodes.push(Node::Code { lang: String::new(), text: tbl });
+        } else if let Some(q) = t.strip_prefix('>') {
+            flush_para(&mut para, &mut nodes);
+            let mut j = new_job();
+            let mut f = base.clone();
+            f.color = p.dim;
+            push_inline(&mut j, q.trim_start(), &f, p, size);
+            nodes.push(Node::Quote(Arc::new(j)));
+        } else {
+            let indent = line.len() - t.len();
+            let bullet = if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+                Some(("•", &t[2..]))
+            } else {
+                let d = t.chars().take_while(|c| c.is_ascii_digit()).count();
+                if d > 0 && d < 4 && t[d..].starts_with(". ") { Some((&t[..d + 1], &t[d + 2..])) } else { None }
+            };
+            if let Some((mark, rest)) = bullet {
+                flush_para(&mut para, &mut nodes);
+                let mut j = new_job();
+                let pad = " ".repeat(indent.min(12) + 1);
+                let mut f = base.clone();
+                f.color = p.accent;
+                j.append(&format!("{pad}{mark}  "), 0.0, f);
+                push_inline(&mut j, rest, &base, p, size);
+                nodes.push(Node::Text(Arc::new(j)));
+            } else {
+                para.push(line);
+            }
+        }
+    }
+    flush_para(&mut para, &mut nodes);
+    nodes
+}
+
+// ---------------------------------------------------------------- State
+
+pub struct ChatState {
+    heights: Vec<f32>,
+    extra_h: f32,
+    open: HashMap<usize, bool>,
+    md: HashMap<usize, MdEntry>,
+    last_w: f32,
+    pub font_size: f32,
+    session_key: String,
+}
+
+impl Default for ChatState {
+    fn default() -> Self {
+        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new() }
+    }
+}
+
+impl ChatState {
+    /// Beim Wechsel der Session aufrufen (leert Caches).
+    pub fn set_session(&mut self, key: &str) {
+        if self.session_key != key {
+            self.session_key = key.to_owned();
+            self.reset();
+        }
+    }
+    pub fn reset(&mut self) {
+        self.heights.clear();
+        self.open.clear();
+        self.md.clear();
+    }
+}
+
+fn truncate_lines(s: &str, max_lines: usize, max_bytes: usize) -> (&str, bool) {
+    let mut end = s.len().min(max_bytes);
+    while !s.is_char_boundary(end) { end -= 1; }
+    let mut cut = end < s.len();
+    let mut n = 0;
+    for (i, c) in s.char_indices() {
+        if i >= end { break; }
+        if c == '\n' {
+            n += 1;
+            if n >= max_lines { end = i; cut = true; break; }
+        }
+    }
+    (&s[..end], cut)
+}
+
+// ---------------------------------------------------------------- Show
+
+const GAP: f32 = 18.0;
+const COL_MAX: f32 = 780.0;
+
+pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: bool, perm: Option<&PermissionView>) -> Vec<ChatAction> {
+    let mut actions = Vec::new();
+    let p = pal_ui(ui);
+    let avail = ui.available_width();
+    let col_w = (avail - 40.0).clamp(200.0, COL_MAX);
+    let x_off = ((avail - col_w) / 2.0).max(0.0);
+    if (avail - st.last_w).abs() > 1.0 {
+        st.last_w = avail;
+    }
+    if st.heights.len() > blocks.len() { st.heights.truncate(blocks.len()); }
+    st.heights.resize(blocks.len(), 90.0);
+    st.md.retain(|k, _| *k < blocks.len());
+
+    if blocks.is_empty() && perm.is_none() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.3);
+            ui.label(RichText::new("Wie kann ich helfen?").font(FontId::new(32.0, theme::serif())).color(p.text));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Tippe eine Nachricht oder / für Befehle").color(p.dim));
+        });
+        return actions;
+    }
+
+    let style_key = (ui.visuals().dark_mode, (st.font_size * 10.0) as i32);
+    let mut dirty = false;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show_viewport(ui, |ui, viewport| {
+            let n_extra = if perm.is_some() || streaming { 1 } else { 0 };
+            let total: f32 = st.heights.iter().map(|h| h + GAP).sum::<f32>() + if n_extra > 0 { st.extra_h + GAP } else { 0.0 } + 24.0;
+            ui.set_min_height(total);
+            ui.set_min_width(avail);
+            let origin = ui.min_rect().min;
+            let mut y = 12.0f32;
+            let (vmin, vmax) = (viewport.min.y - 400.0, viewport.max.y + 400.0);
+            for i in 0..blocks.len() {
+                let h = st.heights[i];
+                if y + h >= vmin && y <= vmax {
+                    let rect = egui::Rect::from_min_size(origin + Vec2::new(x_off, y), Vec2::new(col_w, 10.0));
+                    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                    child.set_width(col_w);
+                    render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..]);
+                    let nh = child.min_rect().height().max(8.0);
+                    if (nh - h).abs() > 0.5 { st.heights[i] = nh; dirty = true; }
+                }
+                y += st.heights[i] + GAP;
+            }
+            if n_extra > 0 {
+                let rect = egui::Rect::from_min_size(origin + Vec2::new(x_off, y), Vec2::new(col_w, 10.0));
+                let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+                child.set_width(col_w);
+                if let Some(pv) = perm {
+                    permission_card(&mut child, pv, &mut actions);
+                } else {
+                    working_indicator(&mut child);
+                }
+                let nh = child.min_rect().height();
+                if (nh - st.extra_h).abs() > 0.5 { st.extra_h = nh; dirty = true; }
+            }
+        });
+    if dirty { ui.ctx().request_repaint(); }
+    actions
+}
+
+fn working_indicator(ui: &mut egui::Ui) {
+    let p = pal_ui(ui);
+    let t = ui.input(|i| i.time);
+    let dots = ((t * 2.5) as usize % 3) + 1;
+    ui.label(RichText::new(format!("✻ Arbeitet{}", ".".repeat(dots))).color(p.accent));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+}
+
+fn permission_card(ui: &mut egui::Ui, pv: &PermissionView, actions: &mut Vec<ChatAction>) {
+    let p = pal_ui(ui);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.5, p.accent))
+        .corner_radius(12)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("Erlaubnis erforderlich: {}", pv.tool)).strong().color(p.accent));
+            let summary = tool_summary(&pv.tool, &pv.input);
+            let text = if summary.is_empty() { serde_json::to_string_pretty(&pv.input).unwrap_or_default() } else { summary };
+            let (t, _) = truncate_lines(&text, 12, 1500);
+            code_frame(ui, p, |ui| { ui.label(RichText::new(t).monospace()); });
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Erlauben").clicked() {
+                    actions.push(ChatAction::Permission { id: pv.id.clone(), allow: true });
+                }
+                if ui.button("Ablehnen").clicked() {
+                    actions.push(ChatAction::Permission { id: pv.id.clone(), allow: false });
+                }
+            });
+        });
+}
+
+fn code_frame(ui: &mut egui::Ui, p: &Palette, f: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(p.code_bg).corner_radius(8).inner_margin(10).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        f(ui);
+    });
+}
+
+fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, key: (bool, i32), live_last: bool, _all: &[Block]) {
+    let p = pal_ui(ui);
+    match b {
+        Block::User(t) => {
+            egui::Frame::new().fill(p.user_bg).corner_radius(14).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(t.as_str()).size(st.font_size));
+            });
+        }
+        Block::Assistant(t) => {
+            markdown(ui, st, idx, t, key, p);
+            if live_last {
+                let on = (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
+                ui.label(RichText::new(if on { "▍" } else { " " }).color(p.accent));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        Block::Thinking(t) => {
+            let open = st.open.entry(idx).or_insert(false);
+            let head = format!("{}  {}", if *open { "▾" } else { "▸" }, if live_last { "Denkt nach…" } else { "Gedankengang" });
+            if ui.add(egui::Label::new(RichText::new(head).italics().color(p.dim)).sense(Sense::click())).clicked() {
+                *open = !*open;
+            }
+            if *open {
+                let (s, cut) = truncate_lines(t, 400, 40_000);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(s).italics().color(p.dim).size(st.font_size * 0.92));
+                        if cut { ui.label(RichText::new("… gekürzt").small().color(p.dim)); }
+                    });
+                });
+            }
+        }
+        Block::Tool { name, input, output, is_error, .. } => tool_card(ui, st, idx, name, input, output.as_deref(), *is_error, live_last),
+        Block::Error(e) => {
+            egui::Frame::new().fill(p.red_bg).stroke(Stroke::new(1.0, p.red)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(e.as_str()).color(p.red));
+            });
+        }
+    }
+}
+
+fn markdown(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, text: &str, key: (bool, i32), p: &'static Palette) {
+    let stale = match st.md.get(&idx) { Some(e) => e.len != text.len() || e.key != key, None => true };
+    if stale {
+        let nodes = parse_md(text, p, st.font_size);
+        st.md.insert(idx, MdEntry { len: text.len(), key, nodes });
+    }
+    let entry = &st.md[&idx];
+    for (n, node) in entry.nodes.iter().enumerate() {
+        match node {
+            Node::Text(job) => { ui.add(egui::Label::new(WidgetText::LayoutJob(job.clone())).wrap()); }
+            Node::Quote(job) => {
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    let r = ui.max_rect();
+                    let _ = r;
+                    ui.label(RichText::new("│").color(p.accent));
+                    ui.add(egui::Label::new(WidgetText::LayoutJob(job.clone())).wrap());
+                });
+            }
+            Node::Rule => { ui.separator(); }
+            Node::Code { lang, text } => {
+                let _ = n;
+                egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(if lang.is_empty() { "text" } else { lang.as_str() }).small().color(p.dim));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::flat_button(ui, RichText::new("Kopieren").small().color(p.dim)).clicked() {
+                                ui.ctx().copy_text(text.clone());
+                            }
+                        });
+                    });
+                    let (t, cut) = truncate_lines(text, 600, 60_000);
+                    ui.add(egui::Label::new(RichText::new(t).monospace()).wrap());
+                    if cut { ui.label(RichText::new("… gekürzt (Kopieren übernimmt alles)").small().color(p.dim)); }
+                });
+            }
+        }
+        ui.add_space(6.0);
+    }
+}
+
+pub fn tool_summary(name: &str, input: &serde_json::Value) -> String {
+    let g = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "Bash" => g("command").to_owned(),
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => g("file_path").to_owned(),
+        "Grep" | "Glob" => {
+            let pat = g("pattern");
+            let path = g("path");
+            if path.is_empty() { pat.to_owned() } else { format!("{pat}  in {path}") }
+        }
+        "WebFetch" => g("url").to_owned(),
+        "WebSearch" => g("query").to_owned(),
+        "Task" | "Agent" => g("description").to_owned(),
+        _ => {
+            if let Some(o) = input.as_object() {
+                for v in o.values() { if let Some(s) = v.as_str() { return s.to_owned(); } }
+            }
+            String::new()
+        }
+    }
+}
+
+fn tool_icon(name: &str) -> &'static str {
+    match name {
+        "Bash" => "❯",
+        "Read" => "📄",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "✎",
+        "Grep" | "Glob" => "🔍",
+        "WebFetch" | "WebSearch" => "🌐",
+        "Task" | "Agent" => "🤖",
+        _ => "⚙",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_card(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, name: &str, input: &serde_json::Value, output: Option<&str>, is_error: bool, live: bool) {
+    let p = pal_ui(ui);
+    let open = *st.open.entry(idx).or_insert(false);
+    let summary = tool_summary(name, input);
+    let one_line = summary.lines().next().unwrap_or("");
+    let one_line: String = if one_line.chars().count() > 90 { one_line.chars().take(90).collect::<String>() + "…" } else { one_line.to_owned() };
+    let pending = output.is_none();
+    let frame = egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, if is_error { p.red } else { p.border })).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 9));
+    let r = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let head = ui.horizontal(|ui| {
+            ui.label(RichText::new(tool_icon(name)).color(p.accent));
+            ui.label(RichText::new(name).strong());
+            ui.label(RichText::new(&one_line).color(p.dim).monospace().size(st.font_size * 0.85));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(if open { "▾" } else { "▸" }).color(p.dim));
+                let (txt, col) = if pending { (if live { "läuft" } else { "…" }, p.yellow) } else if is_error { ("Fehler", p.red) } else { ("✓", p.green) };
+                ui.label(RichText::new(txt).small().color(col));
+            });
+        });
+        if open {
+            ui.add_space(6.0);
+            tool_body(ui, p, name, input, output, is_error, st.font_size);
+        }
+        head.response
+    });
+    let click = ui.interact(r.response.rect, ui.id().with(("tool", idx)), Sense::click());
+    if click.clicked() {
+        st.open.insert(idx, !open);
+    }
+    if click.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    if pending && live { ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); }
+}
+
+fn tool_body(ui: &mut egui::Ui, p: &Palette, name: &str, input: &serde_json::Value, output: Option<&str>, is_error: bool, fs: f32) {
+    let g = |k: &str| input.get(k).and_then(|v| v.as_str());
+    match name {
+        "Edit" => {
+            diff_view(ui, p, g("old_string").unwrap_or(""), g("new_string").unwrap_or(""), fs);
+        }
+        "MultiEdit" => {
+            if let Some(arr) = input.get("edits").and_then(|v| v.as_array()) {
+                for e in arr.iter().take(20) {
+                    diff_view(ui, p, e.get("old_string").and_then(|v| v.as_str()).unwrap_or(""), e.get("new_string").and_then(|v| v.as_str()).unwrap_or(""), fs);
+                }
+            }
+        }
+        "Write" => diff_view(ui, p, "", g("content").unwrap_or(""), fs),
+        "Bash" => {
+            code_frame(ui, p, |ui| { ui.add(egui::Label::new(RichText::new(format!("$ {}", g("command").unwrap_or(""))).monospace().color(p.accent)).wrap()); });
+        }
+        _ => {
+            let s = serde_json::to_string_pretty(input).unwrap_or_default();
+            let (t, _) = truncate_lines(&s, 30, 3000);
+            code_frame(ui, p, |ui| { ui.add(egui::Label::new(RichText::new(t).monospace().color(p.dim)).wrap()); });
+        }
+    }
+    if let Some(out) = output {
+        if !out.is_empty() && !matches!(name, "Edit" | "Write" | "MultiEdit") || is_error {
+            let (t, cut) = truncate_lines(out, 80, 8000);
+            code_frame(ui, p, |ui| {
+                ui.add(egui::Label::new(RichText::new(t).monospace().color(if is_error { p.red } else { p.text })).wrap());
+                if cut { ui.label(RichText::new("… Ausgabe gekürzt").small().color(p.dim)); }
+            });
+        }
+    }
+}
+
+fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
+    const MAX: usize = 120;
+    egui::Frame::new().fill(p.code_bg).corner_radius(8).inner_margin(egui::Margin::same(0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mono = FontId::new(fs * 0.88, FontFamily::Monospace);
+        let mut shown = 0usize;
+        for (src, sign, bg, fg) in [(old, "- ", p.red_bg, p.red), (new, "+ ", p.green_bg, p.green)] {
+            if src.is_empty() { continue; }
+            for l in src.lines() {
+                if shown >= MAX { break; }
+                shown += 1;
+                let w = ui.available_width();
+                let galley = ui.painter().layout(format!("{sign}{l}"), mono.clone(), fg, w - 16.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, galley.size().y + 2.0), Sense::hover());
+                ui.painter().rect_filled(rect, 0, bg);
+                ui.painter().galley(rect.min + Vec2::new(8.0, 1.0), galley, Color32::PLACEHOLDER);
+            }
+        }
+        if shown >= MAX { ui.label(RichText::new("  … Diff gekürzt").small().color(p.dim)); }
+    });
+}
+
+// change 001 - chat.rs: virtualisierte Liste, Markdown-Cache, Tool-Karten, Diff, Permission-Karte
