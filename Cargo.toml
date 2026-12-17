@@ -1,0 +1,16 @@
+[package]
+name = "katana-code"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"
+eframe = "0.38.1"
+egui_commonmark = "0.27.0"
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "process", "io-util", "sync", "macros", "time", "fs"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
