@@ -504,7 +504,7 @@ fn tool_card(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, name: &str, inpu
         }
         head.response
     });
-    let click = ui.interact(r.response.rect, ui.id().with(("tool", idx)), Sense::click());
+    let click = ui.interact(r.response.rect, ui.scope_id().with(("tool", idx)), Sense::click());
     if click.clicked() {
         st.open.insert(idx, !open);
     }

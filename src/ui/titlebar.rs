@@ -16,7 +16,7 @@ pub const LIGHTS_W: f32 = 14.0 + GAP * 2.0 + R * 2.0 + 14.0;
 
 /// Makes `rect` a window drag handle (double-click toggles maximize).
 pub fn drag_region(ui: &mut egui::Ui, rect: Rect, maximized: bool) {
-    let r = ui.interact(rect, ui.id().with("win_drag"), Sense::click_and_drag());
+    let r = ui.interact(rect, ui.scope_id().with("win_drag"), Sense::click_and_drag());
     if r.drag_started_by(egui::PointerButton::Primary) { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
     if r.double_clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized)); }
 }
@@ -54,7 +54,7 @@ pub fn traffic_lights(ui: &mut egui::Ui, x: f32, cy: f32, maximized: bool) {
     let grey = if ui.visuals().dark_mode { Color32::from_gray(0x4A) } else { Color32::from_gray(0xD0) };
     for (i, (fill, rim, glyph)) in colors.iter().enumerate() {
         let c = c0 + vec2(i as f32 * GAP, 0.0);
-        let r = ui.interact(Rect::from_center_size(c, vec2(2.0 * R + 4.0, 2.0 * R + 4.0)), ui.id().with(("light", i)), Sense::click());
+        let r = ui.interact(Rect::from_center_size(c, vec2(2.0 * R + 4.0, 2.0 * R + 4.0)), ui.scope_id().with(("light", i)), Sense::click());
         let active = focused || hover;
         let painter = ui.painter();
         let f = if !active { grey } else if r.is_pointer_button_down_on() { fill.linear_multiply(0.8) } else { *fill };
@@ -74,7 +74,7 @@ pub fn traffic_lights(ui: &mut egui::Ui, x: f32, cy: f32, maximized: bool) {
 pub fn sidebar_button(ui: &mut egui::Ui, center: Pos2) -> bool {
     let p = pal_ui(ui);
     let rect = Rect::from_center_size(center, vec2(28.0, 26.0));
-    let r = ui.interact(rect, ui.id().with(("sb_toggle", center.x as i32)), Sense::click());
+    let r = ui.interact(rect, ui.scope_id().with(("sb_toggle", center.x as i32)), Sense::click());
     if r.hovered() { ui.painter().rect_filled(rect, 7, p.card_hover); }
     let col = if r.hovered() { p.text } else { p.dim };
     let b = Rect::from_center_size(center, vec2(15.0, 12.0));

@@ -96,7 +96,7 @@ fn segmented(ui: &mut egui::Ui, code_mode: bool) -> Option<bool> {
     let mut out = None;
     for (i, (label, is_code)) in [(t("Chat", "Chat"), false), ("Code", true)].into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.min.x + i as f32 * half, rect.min.y), vec2(half, rect.height())).shrink(3.0);
-        let resp = ui.interact(r, ui.id().with(("seg", i)), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with(("seg", i)), Sense::click());
         let sel = code_mode == is_code;
         if sel {
             ui.painter().rect_filled(r, 7, if ui.visuals().dark_mode { p.bg } else { Color32::WHITE });

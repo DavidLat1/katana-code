@@ -8,3 +8,5 @@ pub mod settings_view;
 pub mod titlebar;
 pub mod i18n;
 pub mod icons;
+pub mod commands;
+pub mod toast;

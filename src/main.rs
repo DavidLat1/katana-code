@@ -8,7 +8,7 @@ mod ui;
 use crate::core::*;
 use crate::git::{ops, repo};
 use crate::store::{sessions::{IndexEntry, Store}, settings::{self, Settings}};
-use crate::ui::{chat, git_panel, input, settings_view, sidebar, theme, titlebar};
+use crate::ui::{chat, commands, git_panel, input, settings_view, sidebar, theme, titlebar, toast};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -62,6 +62,11 @@ fn snapshot(cwd: &std::path::Path) -> anyhow::Result<GitSnap> {
     Ok((ops::status(cwd)?, ops::log(cwd, 50).unwrap_or_default(), ops::branches(cwd).unwrap_or_default(), ops::stash_list(cwd).unwrap_or_default()))
 }
 
+enum CmdMsg {
+    Doctor(Vec<commands::Check>),
+    Mcp(String),
+}
+
 enum GitMsg {
     Refreshed(Box<Result<GitSnap, String>>),
     Diff(String, String),
@@ -90,6 +95,10 @@ struct App {
     /// Cached session index (meta files); refreshed only when something was saved/renamed/deleted.
     index: Vec<IndexEntry>,
     index_dirty: bool,
+    modal: Option<commands::Modal>,
+    toasts: toast::Toasts,
+    cmd_tx: Sender<CmdMsg>,
+    cmd_rx: Receiver<CmdMsg>,
 }
 
 impl App {
@@ -98,12 +107,13 @@ impl App {
         theme::apply(&cc.egui_ctx, settings.theme == settings::Theme::Dark, settings.font_size);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
         let (git_tx, git_rx) = channel();
+        let (cmd_tx, cmd_rx) = channel();
         let mut app = App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
-            index: vec![], index_dirty: true,
+            index: vec![], index_dirty: true, modal: None, toasts: Default::default(), cmd_tx, cmd_rx,
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
@@ -150,6 +160,7 @@ impl App {
     }
 
     fn new_session(&mut self) {
+        self.input.focus_next = true;
         let chat = !self.settings.code_mode;
         let cwd = if chat { Self::chat_dir() } else { self.project().or_else(|| std::env::current_dir().ok()).unwrap_or_default() };
         self.side.view = sidebar::View::Chat;
@@ -233,22 +244,170 @@ impl App {
 
     fn send(&mut self, text: String) {
         let Some(idx) = self.active else { return };
-        // Lokale Slash-Befehle
-        let lower = text.to_lowercase();
-        if lower == "/git" { self.side.view = sidebar::View::Git; self.refresh_git(); return; }
-        if lower == "/create_repo" { self.side.view = sidebar::View::Git; self.git.create_open = true;
-            self.git.repo_name = repo::sanitize_repo_name(&self.cwd().file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-            self.refresh_git(); return; }
-        if lower == "/clear" { let l = &mut self.live[idx]; l.rec.blocks.clear(); self.chat.reset(); l.dirty = true; return; }
-        if let Some(m) = lower.strip_prefix("/model ") { self.live[idx].rec.cfg.model = m.trim().to_string(); self.restart(idx); return; }
+        if text.starts_with('/') {
+            let (name, args) = match text.split_once(char::is_whitespace) {
+                Some((n, a)) => (n.to_lowercase(), a.trim().to_string()),
+                None => (text.to_lowercase(), String::new()),
+            };
+            if self.run_command(idx, &name, &args, &text) { return; }
+        }
+        self.send_raw(idx, text.clone(), text);
+    }
+
+    /// Shows `display` as the user's message and sends `prompt` to the backend.
+    fn send_raw(&mut self, idx: usize, display: String, prompt: String) {
         if self.live[idx].handle.is_none() {
             if let Err(e) = self.start_backend(idx) { self.live[idx].rec.blocks.push(Block::Error(e)); return; }
         }
         let l = &mut self.live[idx];
-        l.rec.blocks.push(Block::User(text.clone()));
+        l.rec.blocks.push(Block::User(display));
         crate::store::sessions::auto_title(&mut l.rec);
+        l.rec.updated_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         l.running = true; l.dirty = true;
-        if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::UserMessage(text)); }
+        if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::UserMessage(prompt)); }
+    }
+
+    fn set_model(&mut self, idx: usize, m: String) {
+        self.live[idx].rec.cfg.model = m.clone();
+        self.settings.default_model = m.clone();
+        self.settings_dirty = true;
+        self.restart(idx);
+        let ctx = self.ctx.clone();
+        self.toasts.info(&ctx, format!("{} {}", crate::ui::i18n::t("Modell:", "Model:"), input::model_label(&m)));
+    }
+
+    fn set_perm(&mut self, idx: usize, m: PermissionMode) {
+        self.live[idx].rec.cfg.permission_mode = m.clone();
+        if !self.live[idx].rec.cfg.chat_only { self.settings.default_permission_mode = m.clone(); self.settings_dirty = true; }
+        self.restart(idx);
+        let ctx = self.ctx.clone();
+        self.toasts.info(&ctx, format!("{} {}", crate::ui::i18n::t("Berechtigungen:", "Permissions:"), settings_view::perm_label(&m)));
+    }
+
+    /// Opens a session and syncs the sidebar context (Chat/Code + project) to it.
+    fn select_session(&mut self, id: &str) {
+        self.input.focus_next = true;
+        self.open_saved(id);
+        self.side.view = sidebar::View::Chat;
+        let project = self.project();
+        if let Some(l) = self.active.and_then(|i| self.live.get(i)) {
+            let (chat_only, cwd) = (l.rec.cfg.chat_only, l.rec.cfg.cwd.clone());
+            if chat_only { if self.settings.code_mode { self.settings.code_mode = false; self.settings_dirty = true; } }
+            else if !self.settings.code_mode || project.as_deref().map_or(true, |pp| !sidebar::same_path(pp, &cwd)) {
+                self.settings.code_mode = true; self.settings.add_recent_project(&cwd); self.settings_dirty = true;
+            }
+        }
+    }
+
+    fn export(&mut self, idx: usize) {
+        use crate::ui::i18n::t;
+        let rec = &self.live[idx].rec;
+        let mut md = format!("# {}\n\n", sidebar::display_title(&rec.title));
+        for b in &rec.blocks {
+            match b {
+                Block::User(s) => md.push_str(&format!("**{}:**\n\n{s}\n\n", t("Du", "You"))),
+                Block::Assistant(s) => md.push_str(&format!("**Claude:**\n\n{s}\n\n")),
+                Block::Tool { name, input, .. } => md.push_str(&format!("> `{name}` {}\n\n", chat::tool_summary(name, input).lines().next().unwrap_or(""))),
+                Block::Error(e) => md.push_str(&format!("> ⚠ {e}\n\n")),
+                Block::Thinking(_) => {}
+            }
+        }
+        let fname: String = sidebar::display_title(&rec.title).chars().map(|c| if c.is_alphanumeric() || c == '-' || c == ' ' { c } else { '_' }).collect::<String>().trim().replace(' ', "-");
+        let dir = if rec.cfg.chat_only { dirs::document_dir().unwrap_or_else(|| rec.cfg.cwd.clone()) } else { rec.cfg.cwd.clone() };
+        let ctx = self.ctx.clone();
+        if let Some(path) = rfd::FileDialog::new().set_directory(dir).set_file_name(format!("{fname}.md")).add_filter("Markdown", &["md"]).save_file() {
+            match std::fs::write(&path, md) {
+                Ok(_) => self.toasts.info(&ctx, format!("{} {}", t("Exportiert:", "Exported:"), path.display())),
+                Err(e) => self.toasts.error(&ctx, format!("{}: {e}", t("Export fehlgeschlagen", "Export failed"))),
+            }
+        }
+    }
+
+    /// Local slash commands. Returns false if the text should go to the backend unchanged.
+    fn run_command(&mut self, idx: usize, name: &str, args: &str, raw: &str) -> bool {
+        use crate::ui::i18n::t;
+        use commands::Modal;
+        let ctx = self.ctx.clone();
+        let is_cli = self.live[idx].rec.cfg.backend == BackendKind::Cli;
+        let chat_only = self.live[idx].rec.cfg.chat_only;
+        match name {
+            "/help" => self.modal = Some(Modal::Help),
+            "/clear" => {
+                let l = &mut self.live[idx];
+                l.rec.blocks.clear(); l.rec.cli_session_id = None; l.rec.cfg.resume_id = None; l.rec.last_context = 0; l.dirty = true;
+                self.chat.reset(); self.restart(idx);
+                self.toasts.info(&ctx, t("Verlauf geleert – neuer Kontext", "History cleared – fresh context"));
+            }
+            "/new" => self.new_session(),
+            "/model" => if args.is_empty() { self.modal = Some(Modal::Model) } else { self.set_model(idx, args.to_string()) },
+            "/permissions" => self.modal = Some(Modal::Permissions),
+            "/plan" => self.set_perm(idx, PermissionMode::Plan),
+            "/usage" | "/cost" => self.modal = Some(Modal::Usage),
+            "/context" => self.modal = Some(Modal::Context),
+            "/status" => self.modal = Some(Modal::Status),
+            "/doctor" => {
+                self.modal = Some(Modal::Doctor(None));
+                let tx = self.cmd_tx.clone();
+                let (cli, key) = (settings::claude_cli_logged_in(), settings::get_api_key().is_some());
+                std::thread::spawn(move || { let _ = tx.send(CmdMsg::Doctor(commands::doctor(cli, key))); ctx.request_repaint(); });
+            }
+            "/memory" => {
+                let path = self.live[idx].rec.cfg.cwd.join("CLAUDE.md");
+                let text = std::fs::read_to_string(&path);
+                self.modal = Some(Modal::Memory { existed: text.is_ok(), text: text.unwrap_or_default(), path });
+            }
+            "/resume" => self.modal = Some(Modal::Resume(String::new())),
+            "/rename" => {
+                if args.is_empty() { self.input.text = "/rename ".into(); self.input.focus_next = true; }
+                else { let l = &mut self.live[idx]; l.rec.title = args.to_string(); l.dirty = true; self.index_dirty = true; self.toasts.info(&ctx, t("Umbenannt", "Renamed")); }
+            }
+            "/export" => self.export(idx),
+            "/mcp" => {
+                self.modal = Some(Modal::Mcp(None));
+                let tx = self.cmd_tx.clone();
+                let cwd = self.live[idx].rec.cfg.cwd.clone();
+                std::thread::spawn(move || {
+                    let out = ops::run_output("claude", &cwd, &["mcp", "list"])
+                        .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                        .unwrap_or_else(|e| e.to_string());
+                    let _ = tx.send(CmdMsg::Mcp(out)); ctx.request_repaint();
+                });
+            }
+            "/agents" => self.modal = Some(Modal::Agents(commands::agents(&self.live[idx].rec.cfg.cwd))),
+            "/git" => { self.settings.code_mode = true; self.side.view = sidebar::View::Git; self.refresh_git(); }
+            "/create_repo" => {
+                self.side.view = sidebar::View::Git; self.git.create_open = true;
+                self.git.repo_name = repo::sanitize_repo_name(&self.cwd().file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+                self.refresh_git();
+            }
+            "/config" | "/settings" => self.side.view = sidebar::View::Settings,
+            "/theme" => {
+                self.settings.theme = if self.settings.theme == settings::Theme::Dark { settings::Theme::Light } else { settings::Theme::Dark };
+                theme::apply(&ctx, self.settings.theme == settings::Theme::Dark, self.settings.font_size);
+                self.chat.reset(); self.settings_dirty = true;
+            }
+            "/language" => {
+                self.settings.language = if self.settings.language == settings::Language::En { settings::Language::De } else { settings::Language::En };
+                crate::ui::i18n::set_english(self.settings.language == settings::Language::En);
+                self.chat.reset(); self.settings_dirty = true;
+            }
+            "/exit" | "/quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "/compact" => {
+                if is_cli { return false; }
+                self.toasts.error(&ctx, t("/compact gibt es nur mit der Claude CLI. Alternativ /clear.", "/compact needs the Claude CLI connection. Use /clear instead."));
+            }
+            n if commands::prompt_for(n).is_some() => {
+                if chat_only { self.toasts.error(&ctx, t("Dieser Befehl braucht ein Projekt (Code-Modus).", "This command needs a project (Code mode).")); return true; }
+                let mut pr = commands::prompt_for(n).unwrap_or_default().to_string();
+                if !args.is_empty() { pr.push_str(&format!("\n\nAdditional instructions: {args}")); }
+                self.send_raw(idx, raw.to_string(), pr);
+            }
+            _ => {
+                if is_cli { return false; } // custom CLI commands (skills, plugins) are handled by claude itself
+                self.toasts.error(&ctx, format!("{}: {name}  –  /help", t("Unbekannter Befehl", "Unknown command")));
+            }
+        }
+        true
     }
 
     fn restart(&mut self, idx: usize) {
@@ -369,6 +528,16 @@ impl App {
         }
     }
 
+    fn poll_cmd(&mut self) {
+        while let Ok(m) = self.cmd_rx.try_recv() {
+            match (m, self.modal.as_mut()) {
+                (CmdMsg::Doctor(v), Some(commands::Modal::Doctor(r))) => *r = Some(v),
+                (CmdMsg::Mcp(v), Some(commands::Modal::Mcp(r))) => *r = Some(v),
+                _ => {}
+            }
+        }
+    }
+
     fn poll_git(&mut self) {
         while let Ok(m) = self.git_rx.try_recv() {
             self.git.busy = false;
@@ -378,7 +547,7 @@ impl App {
                     Err(e) => { self.git.status = None; self.git.not_repo = e == "NOT_REPO"; if !self.git.not_repo { self.git.info = e; } }
                 },
                 GitMsg::Diff(t, d) => { self.git.diff_title = t; self.git.diff = d; }
-                GitMsg::Info(i) => if !i.is_empty() { self.git.info = i },
+                GitMsg::Info(i) => if !i.is_empty() { if i.starts_with("Fehler") { self.toasts.error(&self.ctx, i.clone()); } else { self.toasts.info(&self.ctx, i.clone()); } self.git.info = i },
                 GitMsg::Message(m) => self.git.message = m,
             }
         }
@@ -390,6 +559,7 @@ impl eframe::App for App {
         use crate::ui::i18n::t;
         self.poll_backend();
         self.poll_git();
+        self.poll_cmd();
         self.track_window(ui.ctx());
         self.autosave();
         self.refresh_index();
@@ -457,18 +627,7 @@ impl eframe::App for App {
         for a in side_actions {
             match a {
                 sidebar::SidebarAction::NewSession => self.new_session(),
-                sidebar::SidebarAction::Select(id) => {
-                    self.open_saved(&id);
-                    self.side.view = sidebar::View::Chat;
-                    // keep sidebar context in sync with the chosen session (search spans all projects)
-                    if let Some(l) = self.active.and_then(|i| self.live.get(i)) {
-                        let (chat_only, cwd) = (l.rec.cfg.chat_only, l.rec.cfg.cwd.clone());
-                        if chat_only { if self.settings.code_mode { self.settings.code_mode = false; self.settings_dirty = true; } }
-                        else if !self.settings.code_mode || project.as_deref().map_or(true, |pp| !sidebar::same_path(pp, &cwd)) {
-                            self.settings.code_mode = true; self.settings.add_recent_project(&cwd); self.settings_dirty = true;
-                        }
-                    }
-                }
+                sidebar::SidebarAction::Select(id) => self.select_session(&id),
                 sidebar::SidebarAction::Rename(id, tt) => { let _ = self.store.rename(&id, &tt); if let Some(l) = self.live.iter_mut().find(|l| l.rec.id == id) { l.rec.title = tt; } self.index_dirty = true; }
                 sidebar::SidebarAction::Delete(id) => {
                     let _ = self.store.delete(&id); self.index_dirty = true;
@@ -506,7 +665,8 @@ impl eframe::App for App {
                 sidebar::View::Chat => {
                     let l = &self.live[idx];
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
-                        input_actions = input::show(ui, &mut self.input, &l.slash, l.running, &l.rec.cfg.model, &l.rec.cfg.backend, &l.rec.cfg.permission_mode);
+                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only };
+                        input_actions = input::show(ui, &mut self.input, &info);
                     });
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                         self.chat.set_session(&l.rec.id);
@@ -528,9 +688,10 @@ impl eframe::App for App {
             match a {
                 input::InputAction::Send(tx) => self.send(tx),
                 input::InputAction::Stop => { let l = &mut self.live[idx]; if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::Interrupt); } l.running = false; }
-                input::InputAction::SetModel(m) => { self.live[idx].rec.cfg.model = m.clone(); self.settings.default_model = m; self.settings_dirty = true; self.restart(idx); }
+                input::InputAction::OpenModel => self.modal = Some(commands::Modal::Model),
+                input::InputAction::OpenPermissions => self.modal = Some(commands::Modal::Permissions),
+                input::InputAction::OpenContext => self.modal = Some(commands::Modal::Context),
                 input::InputAction::SetBackend(b) => { self.live[idx].rec.cfg.backend = b.clone(); self.settings.default_backend = b; self.settings_dirty = true; self.restart(idx); }
-                input::InputAction::SetPermission(m) => { self.live[idx].rec.cfg.permission_mode = m.clone(); if !self.live[idx].rec.cfg.chat_only { self.settings.default_permission_mode = m; self.settings_dirty = true; } self.restart(idx); }
             }
         }
         for a in git_actions { self.handle_git(a); }
@@ -548,6 +709,29 @@ impl eframe::App for App {
                 settings_view::SettingsAction::OpenDataDir => { let _ = std::process::Command::new("explorer").arg(settings::base_dir()).spawn(); }
             }
         }
+        // ---- Dialogs of slash commands ----
+        if self.modal.is_some() {
+            let idx = self.active.unwrap_or(0).min(self.live.len() - 1);
+            let l = &self.live[idx];
+            let data = commands::ModalData {
+                model: &l.rec.cfg.model, perm: &l.rec.cfg.permission_mode, backend: settings_view::backend_label(&l.rec.cfg.backend),
+                tokens_in: l.rec.tokens_in, tokens_out: l.rec.tokens_out, turns: l.rec.turns, last_context: l.rec.last_context,
+                total_tokens, sessions: &items, session_id: &l.rec.id, cli_session: l.rec.cli_session_id.as_deref(), cwd: &l.rec.cfg.cwd, title: &l.rec.title,
+            };
+            let acts = commands::show(ui.ctx(), &mut self.modal, &data);
+            for a in acts {
+                match a {
+                    commands::ModalAction::SetModel(m) => self.set_model(idx, m),
+                    commands::ModalAction::SetPermission(m) => self.set_perm(idx, m),
+                    commands::ModalAction::Open(id) => self.select_session(&id),
+                    commands::ModalAction::SaveMemory(path, text) => match std::fs::write(&path, text) {
+                        Ok(_) => self.toasts.info(ui.ctx(), t("CLAUDE.md gespeichert", "CLAUDE.md saved")),
+                        Err(e) => self.toasts.error(ui.ctx(), format!("{}: {e}", t("Fehler", "Error"))),
+                    },
+                }
+            }
+        }
+        self.toasts.show(ui.ctx());
         if self.live.iter().any(|l| l.running) { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
     }
 
@@ -567,3 +751,4 @@ impl eframe::App for App {
 // change 004 - Git: Branches wechseln/erstellen/loeschen, Fetch, Stash push/pop
 // change 005 - Security: neue GitHub-Repos standardmaessig privat
 // change 006 - Neues Layout: Seitenleiste volle Hoehe mit Ampel-Punkten, Chat/Code-Modus, Projekt-Kontext mit eigenen Sessions, Index-Cache, Token-Zaehler, Strg+K, Zoom, Esc stoppt
+// change 007 - Slash-Befehle mit eigener UI, Prompt-Befehle, CLI-Durchreichung, Export, Toasts, neue Eingabeleiste
