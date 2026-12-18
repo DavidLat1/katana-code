@@ -18,7 +18,7 @@ pub struct GhAuth {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
@@ -244,3 +244,4 @@ mod tests {
 
 // change 001 - repo.rs: create_repo, gh_auth_status, create_pr, list_prs, Namens-Saeuberung mit Tests
 // change 002 - Security: breitere Default-.gitignore fuer Geheimnisse
+// change 003 - PullRequest Default fuer die UI

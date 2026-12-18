@@ -1,5 +1,6 @@
 ﻿//! Git-Ansicht: Status, Diff, Commit, Push/Pull, Log, Repo auf GitHub erstellen.
 use crate::git::ops::{Branch, FileEntry, GitStatus, LogEntry, StashEntry};
+use crate::git::repo::PullRequest;
 use crate::ui::i18n::t;
 use crate::ui::theme;
 use egui::RichText;
@@ -21,6 +22,9 @@ pub struct GitViewState {
     pub branches: Vec<Branch>,
     pub stashes: Vec<StashEntry>,
     pub new_branch: String,
+    pub prs: Option<Vec<PullRequest>>,
+    pub pr_title: String,
+    pub pr_body: String,
 }
 
 pub enum GitAction {
@@ -41,6 +45,8 @@ pub enum GitAction {
     Fetch,
     StashPush,
     StashPop,
+    LoadPrs,
+    CreatePr { title: String, body: String },
     CreateRepo { name: String, desc: String, public: bool },
 }
 
@@ -96,6 +102,34 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
                 }
             });
         });
+        let pr_head = match &st.prs { Some(v) => format!("Pull Requests ({})", v.len()), None => "Pull Requests".to_string() };
+        let pr_resp = ui.collapsing(pr_head, |ui| {
+            match &st.prs {
+                None => { ui.label(RichText::new(t("Wird geladen …", "Loading …")).color(p.dim)); }
+                Some(v) if v.is_empty() => { ui.label(RichText::new(t("Keine offenen Pull Requests.", "No open pull requests.")).color(p.dim)); }
+                Some(v) => {
+                    for pr in v {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("#{}", pr.number)).monospace().color(p.accent));
+                            if ui.link(&pr.title).on_hover_text(&pr.url).clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(&pr.url)); }
+                            ui.label(RichText::new(format!("{} · {} · {}", pr.branch, pr.author, pr.state)).small().color(p.dim));
+                        });
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(t("Neuer Pull Request für den aktuellen Branch", "New pull request for the current branch")).strong());
+            ui.add(egui::TextEdit::singleline(&mut st.pr_title).hint_text(t("Titel", "Title")).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut st.pr_body).hint_text(t("Beschreibung (optional)", "Description (optional)")).desired_rows(2).desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, t("PR erstellen", "Create PR")).clicked() && !st.pr_title.trim().is_empty() {
+                    a.push(GitAction::CreatePr { title: st.pr_title.trim().to_string(), body: st.pr_body.clone() });
+                    st.pr_title.clear(); st.pr_body.clear();
+                }
+                if ui.button(t("Aktualisieren", "Refresh")).clicked() { a.push(GitAction::LoadPrs); }
+            });
+        });
+        if pr_resp.fully_open() && st.prs.is_none() && !st.busy { st.prs = Some(vec![]); a.push(GitAction::LoadPrs); }
         ui.separator();
         egui::ScrollArea::vertical().id_salt("git_files").max_height(240.0).show(ui, |ui| {
             let staged: Vec<&FileEntry> = s.staged().collect();
@@ -186,3 +220,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
 // change 001 - Git-Ansicht mit Status, Diff, Commit, Verlauf und Repo-Erstellung
 // change 004 - Git: Branches wechseln/erstellen/loeschen, Fetch, Stash push/pop
 // change 003 - Deutsch und Englisch
+// change 004 - Pull Requests anzeigen und erstellen

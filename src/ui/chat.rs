@@ -264,7 +264,6 @@ const COL_MAX: f32 = 780.0;
 pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: bool, perm: Option<&PermissionView>) -> Vec<ChatAction> {
     st.streaming_since = if streaming { st.streaming_since.or(Some(ui.input(|i| i.time))) } else { None };
     let mut actions = Vec::new();
-    let p = pal_ui(ui);
     let avail = ui.available_width();
     let col_w = (avail - 40.0).clamp(200.0, COL_MAX);
     let x_off = ((avail - col_w) / 2.0).max(0.0);

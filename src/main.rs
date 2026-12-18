@@ -72,6 +72,7 @@ enum GitMsg {
     Diff(String, String),
     Info(String),
     Message(String),
+    Prs(Result<Vec<repo::PullRequest>, String>),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -96,6 +97,9 @@ struct App {
     index: Vec<IndexEntry>,
     index_dirty: bool,
     modal: Option<commands::Modal>,
+    /// A response finished: ask for attention if the window is in the background.
+    notify: bool,
+    last_title: String,
     toasts: toast::Toasts,
     cmd_tx: Sender<CmdMsg>,
     cmd_rx: Receiver<CmdMsg>,
@@ -116,7 +120,7 @@ impl App {
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
-            index: vec![], index_dirty: true, modal: None, toasts: Default::default(), cmd_tx, cmd_rx,
+            index: vec![], index_dirty: true, modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
@@ -420,6 +424,7 @@ impl App {
     }
 
     fn poll_backend(&mut self) {
+        let mut notify = false;
         for l in &mut self.live {
             let Some(rx) = &l.rx else { continue };
             while let Ok(ev) = rx.try_recv() {
@@ -436,7 +441,7 @@ impl App {
                     }
                     UiEvent::PermissionRequest { id, tool, input } => l.perm = Some(chat::PermissionView { id, tool, input }),
                     UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, .. } => {
-                        l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0);
+                        l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); notify = true;
                         l.rec.tokens_in += input_tokens; l.rec.tokens_out += output_tokens; l.rec.turns += 1; l.rec.last_context = input_tokens;
                     }
                     UiEvent::Error(e) => { l.rec.blocks.push(Block::Error(e)); l.running = false; }
@@ -444,6 +449,7 @@ impl App {
                 }
             }
         }
+        if notify { self.notify = true; }
     }
 
     fn autosave(&mut self) {
@@ -496,6 +502,12 @@ impl App {
             G::Fetch => self.git_op(|c| ops::fetch(c)),
             G::StashPush => self.git_op(|c| ops::stash_push(c, None, true)),
             G::StashPop => self.git_op(|c| ops::stash_pop(c)),
+            G::LoadPrs => {
+                let cwd = self.cwd(); let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+                self.git.busy = true;
+                std::thread::spawn(move || { let _ = tx.send(GitMsg::Prs(repo::list_prs(&cwd).map_err(|e| e.to_string()))); ctx.request_repaint(); });
+            }
+            G::CreatePr { title, body } => self.git_op(move |c| repo::create_pr(c, &title, &body).map(|u| format!("Pull Request: {u}"))),
             G::Push => self.git_op(|c| ops::push(c)),
             G::Pull => self.git_op(|c| ops::pull(c)),
             G::Init => self.git_op(|c| ops::init(c).map(|_| "Repository initialisiert".into())),
@@ -552,6 +564,7 @@ impl App {
                 GitMsg::Diff(t, d) => { self.git.diff_title = t; self.git.diff = d; }
                 GitMsg::Info(i) => if !i.is_empty() { if i.starts_with("Fehler") { self.toasts.error(&self.ctx, i.clone()); } else { self.toasts.info(&self.ctx, i.clone()); } self.git.info = i },
                 GitMsg::Message(m) => self.git.message = m,
+                GitMsg::Prs(r) => match r { Ok(v) => self.git.prs = Some(v), Err(e) => { self.git.prs = Some(vec![]); self.toasts.error(&self.ctx, e); } },
             }
         }
     }
@@ -722,6 +735,36 @@ impl eframe::App for App {
                 settings_view::SettingsAction::OpenDataDir => { let _ = std::process::Command::new("explorer").arg(settings::base_dir()).spawn(); }
             }
         }
+        // ---- Drag & drop: dropped files become @mentions ----
+        let (dropped, hovering) = ui.ctx().input(|i| (i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(), !i.raw.hovered_files.is_empty()));
+        if hovering {
+            let r = ui.ctx().content_rect();
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("kt_drop")));
+            painter.rect_filled(r, 0, egui::Color32::from_black_alpha(110));
+            painter.rect_stroke(r.shrink(18.0), 18, egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, t("Dateien hier ablegen", "Drop files here"), egui::FontId::proportional(24.0), egui::Color32::WHITE);
+        }
+        if !dropped.is_empty() {
+            let cwd = self.cwd();
+            for f in dropped {
+                let shown = f.strip_prefix(&cwd).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| f.display().to_string());
+                if !self.input.text.is_empty() && !self.input.text.ends_with(' ') { self.input.text.push(' '); }
+                self.input.text.push_str(&format!("@{shown} "));
+            }
+            self.side.view = sidebar::View::Chat;
+            self.input.focus_next = true;
+        }
+
+        // ---- Window title + taskbar attention ----
+        let wt = format!("{} – Katana Code", title);
+        if wt != self.last_title { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(wt.clone())); self.last_title = wt; }
+        if self.notify {
+            self.notify = false;
+            if !ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            }
+        }
+
         // ---- Dialogs of slash commands ----
         if self.modal.is_some() {
             let idx = self.active.unwrap_or(0).min(self.live.len() - 1);
@@ -767,3 +810,4 @@ impl eframe::App for App {
 // change 007 - Slash-Befehle mit eigener UI, Prompt-Befehle, CLI-Durchreichung, Export, Toasts, neue Eingabeleiste
 // change 008 - Chat-Aktionen: Vorschlaege und Erneut senden
 // change 009 - Fix: @ auf deutscher Tastatur (AltGr+Q) hat die App beendet - egui-Quit-Kuerzel und egui-Zoom deaktiviert
+// change 010 - Pull Requests, Drag und Drop von Dateien, Fenstertitel, Taskleisten-Hinweis wenn Claude fertig ist
