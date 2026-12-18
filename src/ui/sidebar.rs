@@ -207,8 +207,17 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 fn search_box(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, actions: &mut Vec<SidebarAction>) {
     let p = pal_ui(ui);
+    let edit_id = ui.make_persistent_id("kt_session_search");
+    // Keys are taken before the TextEdit sees them (it would drop focus on Enter).
+    let (mut down, mut up, mut enter, mut esc) = (false, false, false, false);
+    if ui.memory(|m| m.has_focus(edit_id)) {
+        (down, up, enter, esc) = ui.input_mut(|i| (
+            i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+    }
     let resp = ui.add(
         egui::TextEdit::singleline(&mut st.search)
+            .id(edit_id)
             .hint_text(t("Sessions suchen …   Strg+K", "Search sessions …   Ctrl+K"))
             .desired_width(f32::INFINITY)
             .margin(egui::Margin { left: 32, right: 10, top: 7, bottom: 7 }),
@@ -224,14 +233,11 @@ fn search_box(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, acti
     let open = (resp.has_focus() || st.popup_hovered) && !hits.is_empty();
     if !open { st.popup_hovered = false; st.search_sel = 0; return; }
     st.search_sel = st.search_sel.min(hits.len() - 1);
-    if resp.has_focus() {
-        let (down, up, enter, esc) = ui.input_mut(|i| (
-            i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+    {
         if down { st.search_sel = (st.search_sel + 1) % hits.len(); }
         if up { st.search_sel = (st.search_sel + hits.len() - 1) % hits.len(); }
         if esc { st.search.clear(); resp.surrender_focus(); return; }
-        if enter || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+        if enter {
             actions.push(SidebarAction::Select(hits[st.search_sel].id.clone()));
             st.search.clear();
             resp.surrender_focus();
@@ -329,3 +335,4 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
 // change 001 - sidebar.rs: Sessionliste, Suche, Gruppierung, Kontextmenue, Ansichtsumschalter
 // change 002 - Neu: Ampel-Punkte oben links, Chat/Code-Umschalter, Projektwahl, Such-Dropdown mit Tastatur, Footer immer sichtbar, Tokens statt Dollar
 // change 003 - Vektor-Icons fuer Navigation, Umschalter, Suche und Projektwahl
+// change 004 - Sessionsuche: Enter und Pfeiltasten werden vor dem Textfeld abgefangen - Enter oeffnet den Treffer

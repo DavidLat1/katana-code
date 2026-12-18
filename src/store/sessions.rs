@@ -26,6 +26,9 @@ pub struct IndexEntry {
     pub tokens: u64,
     #[serde(default)]
     pub chat_only: bool,
+    /// Claude CLI session id behind a local session ("" = none), to hide the CLI duplicate.
+    #[serde(default)]
+    pub cli_id: Option<String>,
 }
 
 pub struct Store { dir: PathBuf }
@@ -101,6 +104,7 @@ impl Store {
             source: Source::Local,
             tokens: rec.tokens_in + rec.tokens_out,
             chat_only: rec.cfg.chat_only,
+            cli_id: Some(rec.cli_session_id.clone().unwrap_or_default()),
         };
         atomic_write(&self.path(&rec.id), &serde_json::to_vec(rec)?)?;
         atomic_write(&self.meta_path(&rec.id), &serde_json::to_vec(&meta)?)?;
@@ -141,7 +145,11 @@ impl Store {
             let p = ent.path();
             match p.extension().and_then(|e| e.to_str()) {
                 Some("meta") => {
-                    if let Some(e) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<IndexEntry>(&b).ok()) {
+                    if let Some(mut e) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<IndexEntry>(&b).ok()) {
+                        // old meta without cli_id: read the session once and rewrite the meta
+                        if e.cli_id.is_none() {
+                            if let Ok(rec) = self.load(&e.id) { let _ = self.save(&rec); e.cli_id = Some(rec.cli_session_id.unwrap_or_default()); }
+                        }
                         out.push(e);
                     }
                 }
@@ -164,20 +172,19 @@ impl Store {
     /// Lokale + importierbare Claude-CLI-Sessions (CLI-Sessions, die schon lokal fortgesetzt wurden, werden nicht doppelt gelistet).
     pub fn list_all(&self) -> Vec<IndexEntry> {
         let mut local = self.list_index();
-        let known: std::collections::HashSet<String> = local
-            .iter()
-            .filter_map(|e| self.cli_id_of(&e.id))
-            .collect();
-        for e in list_cli_index() {
-            if !known.contains(e.id.trim_start_matches(CLI_PREFIX)) { local.push(e); }
-        }
-        local.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+        merge_cli(&mut local, list_cli_index());
         local
     }
 
-    fn cli_id_of(&self, id: &str) -> Option<String> {
-        self.load(id).ok().and_then(|r| r.cli_session_id)
+}
+
+/// Adds CLI sessions that are not already continued as a local session; newest first.
+pub fn merge_cli(local: &mut Vec<IndexEntry>, cli: Vec<IndexEntry>) {
+    let known: std::collections::HashSet<String> = local.iter().filter_map(|e| e.cli_id.clone()).filter(|s| !s.is_empty()).collect();
+    for e in cli {
+        if !known.contains(e.id.trim_start_matches(CLI_PREFIX)) { local.push(e); }
     }
+    local.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
 }
 
 impl SessionRecord {
@@ -234,7 +241,7 @@ fn user_text(content: &serde_json::Value) -> String {
 
 fn is_real_user_text(t: &str) -> bool {
     let t = t.trim();
-    !t.is_empty() && !t.starts_with('<') && !t.starts_with("Caveat:")
+    !t.is_empty() && !t.starts_with('<') && !t.starts_with("Caveat:") && !t.starts_with("[Request interrupted")
 }
 
 fn tool_result_text(c: &serde_json::Value) -> String {
@@ -275,7 +282,7 @@ pub fn list_cli_index() -> Vec<IndexEntry> {
             }
             let Some(cwd) = cwd else { continue }; // Datei ohne cwd (z.B. nur Metadaten) ueberspringen
             if title.is_empty() { continue; }       // leere Session
-            out.push(IndexEntry { id: format!("{CLI_PREFIX}{sid}"), title, cwd, updated_unix: mtime_unix(&p), cost_usd: 0.0, source: Source::ClaudeCli, tokens: 0, chat_only: false });
+            out.push(IndexEntry { id: format!("{CLI_PREFIX}{sid}"), title, cwd, updated_unix: mtime_unix(&p), cost_usd: 0.0, source: Source::ClaudeCli, tokens: 0, chat_only: false, cli_id: None });
         }
     }
     out.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
@@ -466,3 +473,4 @@ mod tests {
 
 // change 001 - Store fuer Sessions (atomar, Meta-Index, lazy), Gruppierung, Auto-Titel, CLI-Import
 // change 002 - Token-Zaehler und chat_only im Index
+// change 003 - CLI-Session-ID im Index, merge_cli fuer die Seitenleiste, abgebrochene Anfragen nicht als Titel

@@ -96,6 +96,10 @@ struct App {
     /// Cached session index (meta files); refreshed only when something was saved/renamed/deleted.
     index: Vec<IndexEntry>,
     index_dirty: bool,
+    /// Sessions of the Claude CLI (~/.claude/projects), read in the background.
+    cli_index: std::sync::Arc<std::sync::Mutex<Option<Vec<IndexEntry>>>>,
+    cli_scan: Option<std::time::Instant>,
+    cli_cache: Vec<IndexEntry>,
     modal: Option<commands::Modal>,
     /// A response finished: ask for attention if the window is in the background.
     notify: bool,
@@ -120,7 +124,7 @@ impl App {
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
-            index: vec![], index_dirty: true, modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
+            index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
@@ -142,7 +146,24 @@ impl App {
     }
 
     fn refresh_index(&mut self) {
-        if self.index_dirty { self.index = self.store.list_index(); self.index_dirty = false; }
+        // rescan the CLI history in the background at most every 20 s
+        if self.cli_scan.map_or(true, |t| t.elapsed().as_secs() >= 20) {
+            self.cli_scan = Some(std::time::Instant::now());
+            let slot = self.cli_index.clone(); let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let v = crate::store::sessions::list_cli_index();
+                if let Ok(mut s) = slot.lock() { *s = Some(v); }
+                ctx.request_repaint();
+            });
+        }
+        if let Some(cli) = self.cli_index.lock().ok().and_then(|mut s| s.take()) {
+            self.cli_cache = cli; self.index_dirty = true;
+        }
+        if self.index_dirty {
+            let mut v = self.store.list_index();
+            crate::store::sessions::merge_cli(&mut v, self.cli_cache.clone());
+            self.index = v; self.index_dirty = false;
+        }
     }
 
     /// Does a session belong to the current sidebar context (Chat, or Code + current project)?
@@ -682,7 +703,14 @@ impl eframe::App for App {
                     let l = &self.live[idx];
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
                         let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only };
-                        input_actions = input::show(ui, &mut self.input, &info);
+                        // same column as the chat (centered, max 780) instead of the full width
+                        let avail = ui.available_width();
+                        let w = (avail - 40.0).clamp(200.0, 780.0).round();
+                        let pad = ((avail - w) / 2.0).max(0.0).round();
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            ui.vertical(|ui| { ui.set_width(w); input_actions = input::show(ui, &mut self.input, &info); });
+                        });
                     });
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                         self.chat.set_session(&l.rec.id);
@@ -811,3 +839,4 @@ impl eframe::App for App {
 // change 008 - Chat-Aktionen: Vorschlaege und Erneut senden
 // change 009 - Fix: @ auf deutscher Tastatur (AltGr+Q) hat die App beendet - egui-Quit-Kuerzel und egui-Zoom deaktiviert
 // change 010 - Pull Requests, Drag und Drop von Dateien, Fenstertitel, Taskleisten-Hinweis wenn Claude fertig ist
+// change 011 - Claude-CLI-Sessions unter Zuletzt (Hintergrund-Scan), Eingabefeld so schmal wie die Chat-Spalte
