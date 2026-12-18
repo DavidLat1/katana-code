@@ -112,7 +112,7 @@ fn sensitive_roots() -> &'static Vec<String> {
     R.get_or_init(|| {
         let mut v: Vec<PathBuf> = vec![crate::store::settings::base_dir(), crate::store::settings::claude_home().join(".credentials.json")];
         if let Some(h) = dirs::home_dir() {
-            for s in [".ssh", ".aws", ".azure", ".gnupg", ".git-credentials", ".netrc", ".npmrc", ".docker/config.json", ".config/gh", ".config/gcloud"] { v.push(h.join(s)); }
+            for s in [".claude/.credentials.json", ".ssh", ".aws", ".azure", ".gnupg", ".git-credentials", ".netrc", ".npmrc", ".docker/config.json", ".config/gh", ".config/gcloud"] { v.push(h.join(s)); }
         }
         if let Some(a) = dirs::config_dir() { v.push(a.join("GitHub CLI")); }
         v.iter().map(|p| path_key(p)).collect()
@@ -540,3 +540,4 @@ mod tests {
 
 // change 001 - Tools Bash Read Write Edit Glob Grep WebFetch TodoWrite mit Permission-Entscheidung und Pfad-Begrenzung
 // change 002 - Security: Zugangsdaten-Pfade (Claude Login, SSH, gh, App-Daten) fuer alle Tools gesperrt - auch Glob und Grep
+// change 003 - echte ~/.claude/.credentials.json immer sperren, auch wenn KATANA_CLAUDE_DIR umgebogen ist
