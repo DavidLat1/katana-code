@@ -104,6 +104,9 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
         crate::ui::i18n::set_english(settings.language == settings::Language::En);
+        // egui quits on Ctrl+Q by default. On German keyboards AltGr is Ctrl+Alt, so typing @ (AltGr+Q) closed the app.
+        // Keyboard zoom is ours too (font size), so egui must not scale the whole UI on Ctrl +/-.
+        cc.egui_ctx.options_mut(|o| { o.quit_shortcuts.clear(); o.zoom_with_keyboard = false; });
         theme::apply(&cc.egui_ctx, settings.theme == settings::Theme::Dark, settings.font_size);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
         let (git_tx, git_rx) = channel();
@@ -671,6 +674,7 @@ impl eframe::App for App {
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                         self.chat.set_session(&l.rec.id);
                         self.chat.font_size = self.settings.font_size;
+                        self.chat.chat_only = l.rec.cfg.chat_only;
                         chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perm.as_ref());
                     });
                 }
@@ -680,9 +684,18 @@ impl eframe::App for App {
         });
 
         for a in chat_actions {
-            let chat::ChatAction::Permission { id, allow } = a;
-            let l = &mut self.live[idx]; l.perm = None;
-            if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::PermissionAnswer { id, allow }); }
+            match a {
+                chat::ChatAction::Permission { id, allow } => {
+                    let l = &mut self.live[idx]; l.perm = None;
+                    if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::PermissionAnswer { id, allow }); }
+                }
+                // a suggestion ending in a space is a sentence starter: put it in the composer
+                chat::ChatAction::Suggest(tx) => if tx.ends_with(' ') { self.input.text = tx; self.input.focus_next = true; } else { self.send(tx); },
+                chat::ChatAction::Retry => {
+                    let last = self.live[idx].rec.blocks.iter().rev().find_map(|b| if let Block::User(u) = b { Some(u.clone()) } else { None });
+                    if let Some(u) = last { if !self.live[idx].running { self.send(u); } }
+                }
+            }
         }
         for a in input_actions {
             match a {
@@ -752,3 +765,5 @@ impl eframe::App for App {
 // change 005 - Security: neue GitHub-Repos standardmaessig privat
 // change 006 - Neues Layout: Seitenleiste volle Hoehe mit Ampel-Punkten, Chat/Code-Modus, Projekt-Kontext mit eigenen Sessions, Index-Cache, Token-Zaehler, Strg+K, Zoom, Esc stoppt
 // change 007 - Slash-Befehle mit eigener UI, Prompt-Befehle, CLI-Durchreichung, Export, Toasts, neue Eingabeleiste
+// change 008 - Chat-Aktionen: Vorschlaege und Erneut senden
+// change 009 - Fix: @ auf deutscher Tastatur (AltGr+Q) hat die App beendet - egui-Quit-Kuerzel und egui-Zoom deaktiviert

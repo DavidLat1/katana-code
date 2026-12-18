@@ -167,7 +167,8 @@ pub fn apply(ctx: &egui::Context, dark: bool, font_size: f32) {
         w.corner_radius = r;
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    v.widgets.inactive.bg_fill = p.card;
+    v.widgets.inactive.bg_fill = p.border; // slider rail, checkbox
+    v.slider_trailing_fill = true;
     v.widgets.inactive.weak_bg_fill = p.card;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.hovered.bg_fill = p.card_hover;
@@ -179,7 +180,10 @@ pub fn apply(ctx: &egui::Context, dark: bool, font_size: f32) {
     v.widgets.open.bg_fill = p.card_hover;
     v.widgets.open.weak_bg_fill = p.card_hover;
     style.visuals = v;
-    ctx.set_global_style(style);
+    // Pin egui to our theme (otherwise it follows the OS theme and our style lands in the wrong slot).
+    let th = if dark { egui::Theme::Dark } else { egui::Theme::Light };
+    ctx.set_theme(th);
+    ctx.set_style_of(th, style);
 }
 
 /// Primaerer (oranger) Button.
@@ -209,3 +213,5 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
 
 // change 001 - theme.rs: Paletten, Fonts, apply, Button-Helper
 // change 002 - Schaerfere Schrift: kein Subpixel-Binning, Segoe UI Symbol als Fallback fuer Icons
+// change 003 - Theme fest setzen statt dem System-Theme zu folgen - Akzentfarben greifen jetzt ueberall
+// change 004 - Schiebereglerspur sichtbar und mit Akzentfarbe gefuellt

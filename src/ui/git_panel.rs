@@ -1,5 +1,6 @@
 ﻿//! Git-Ansicht: Status, Diff, Commit, Push/Pull, Log, Repo auf GitHub erstellen.
 use crate::git::ops::{Branch, FileEntry, GitStatus, LogEntry, StashEntry};
+use crate::ui::i18n::t;
 use crate::ui::theme;
 use egui::RichText;
 
@@ -52,10 +53,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
     let p = theme::pal_ui(ui);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Git").family(theme::serif()).size(24.0));
+        ui.label(RichText::new("Git").family(theme::serif()).size(28.0));
         if st.busy { ui.spinner(); }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Repo auf GitHub erstellen").clicked() { st.create_open = true; }
+            if ui.button(t("Repo auf GitHub erstellen", "Create GitHub repo")).clicked() { st.create_open = true; }
             if ui.button("↻").clicked() { a.push(GitAction::Refresh); }
         });
     });
@@ -63,7 +64,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
 
     if st.not_repo {
         ui.add_space(12.0);
-        ui.label("Dieser Ordner ist noch kein Git-Repository.");
+        ui.label(t("Dieser Ordner ist noch kein Git-Repository.", "This folder is not a Git repository yet."));
         if theme::primary_button(ui, "git init").clicked() { a.push(GitAction::Init); }
     }
 
@@ -74,7 +75,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
             if ui.button("Pull").clicked() { a.push(GitAction::Pull); }
             if ui.button("Push").clicked() { a.push(GitAction::Push); }
             if ui.button("Fetch").clicked() { a.push(GitAction::Fetch); }
-            if ui.button("Stash").on_hover_text("Änderungen (inkl. neuer Dateien) zwischenspeichern").clicked() { a.push(GitAction::StashPush); }
+            if ui.button("Stash").on_hover_text(t("Änderungen (inkl. neuer Dateien) zwischenspeichern", "Stash changes (incl. new files)")).clicked() { a.push(GitAction::StashPush); }
             if !st.stashes.is_empty() && ui.button(format!("Stash pop ({})", st.stashes.len())).on_hover_text(st.stashes[0].message.clone()).clicked() { a.push(GitAction::StashPop); }
         });
         ui.collapsing(format!("Branches ({})", st.branches.iter().filter(|b| !b.remote).count()), |ui| {
@@ -82,15 +83,15 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
                 ui.horizontal(|ui| {
                     if b.current { ui.label(RichText::new(format!("● {}", b.name)).strong().color(p.accent)); }
                     else {
-                        if ui.link(&b.name).on_hover_text("Auschecken").clicked() { a.push(GitAction::Checkout(b.name.clone())); }
-                        if ui.small_button("🗑").on_hover_text("Branch löschen (nur wenn gemerged)").clicked() { a.push(GitAction::DeleteBranch(b.name.clone())); }
+                        if ui.link(&b.name).on_hover_text(t("Auschecken", "Checkout")).clicked() { a.push(GitAction::Checkout(b.name.clone())); }
+                        if ui.small_button("🗑").on_hover_text(t("Branch löschen (nur wenn gemerged)", "Delete branch (only if merged)")).clicked() { a.push(GitAction::DeleteBranch(b.name.clone())); }
                     }
                     if let Some(u) = &b.upstream { ui.label(RichText::new(u).small().color(p.dim)); }
                 });
             }
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut st.new_branch).hint_text("Neuer Branch").desired_width(160.0));
-                if ui.button("Erstellen").clicked() && !st.new_branch.trim().is_empty() {
+                ui.add(egui::TextEdit::singleline(&mut st.new_branch).hint_text(t("Neuer Branch", "New branch")).desired_width(160.0));
+                if ui.button(t("Erstellen", "Create")).clicked() && !st.new_branch.trim().is_empty() {
                     a.push(GitAction::CreateBranch(st.new_branch.trim().to_string())); st.new_branch.clear();
                 }
             });
@@ -100,7 +101,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
             let staged: Vec<&FileEntry> = s.staged().collect();
             let unstaged: Vec<&FileEntry> = s.unstaged().chain(s.untracked()).collect();
             ui.horizontal(|ui| {
-                ui.strong(format!("Gestaged ({})", staged.len()));
+                ui.strong(format!("{} ({})", t("Gestaged", "Staged"), staged.len()));
             });
             for f in &staged {
                 ui.horizontal(|ui| {
@@ -111,13 +112,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.strong(format!("Änderungen ({})", unstaged.len()));
-                if ui.small_button("Alle stagen").clicked() { a.push(GitAction::StageAll); }
+                ui.strong(format!("{} ({})", t("Änderungen", "Changes"), unstaged.len()));
+                if ui.small_button(t("Alle stagen", "Stage all")).clicked() { a.push(GitAction::StageAll); }
             });
             for f in &unstaged {
                 ui.horizontal(|ui| {
                     if ui.small_button("+").on_hover_text("Stage").clicked() { a.push(GitAction::Stage(f.path.clone())); }
-                    if !f.untracked && ui.small_button("↺").on_hover_text("Änderungen verwerfen").clicked() { a.push(GitAction::Discard(f.path.clone())); }
+                    if !f.untracked && ui.small_button("↺").on_hover_text(t("Änderungen verwerfen", "Discard changes")).clicked() { a.push(GitAction::Discard(f.path.clone())); }
                     ui.monospace(status_char(f, false).to_string());
                     if ui.link(&f.path).clicked() { a.push(GitAction::ShowDiff { path: f.path.clone(), staged: false }); }
                 });
@@ -125,9 +126,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
         });
         ui.separator();
         theme::card_frame(p).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut st.message).hint_text("Commit-Nachricht").desired_rows(3).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut st.message).hint_text(t("Commit-Nachricht", "Commit message")).desired_rows(3).desired_width(f32::INFINITY));
             ui.horizontal(|ui| {
-                if ui.button("✨ Mit Claude generieren").clicked() { a.push(GitAction::GenerateMessage); }
+                if ui.button(t("✨ Mit Claude generieren", "✨ Generate with Claude")).clicked() { a.push(GitAction::GenerateMessage); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::primary_button(ui, "Commit").clicked() && !st.message.trim().is_empty() {
                         a.push(GitAction::Commit(st.message.trim().to_string()));
@@ -149,13 +150,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
             });
         }
         ui.add_space(8.0);
-        ui.strong("Verlauf");
+        ui.strong(t("Verlauf", "History"));
         egui::ScrollArea::vertical().id_salt("git_log").show_rows(ui, 18.0, st.log.len(), |ui, range| {
             for e in &st.log[range] {
                 ui.horizontal(|ui| {
                     ui.monospace(RichText::new(&e.short_hash).color(p.accent));
                     ui.label(&e.subject);
-                    ui.label(RichText::new(format!("{} · {}", e.author, e.date)).color(p.dim).small());
+                    ui.label(RichText::new(format!("{} · {}", e.author, e.date.get(..16).unwrap_or(&e.date).replace('T', " "))).color(p.dim).small());
                 });
             }
         });
@@ -163,16 +164,16 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
 
     if st.create_open {
         let mut open = true;
-        egui::Window::new("Repo auf GitHub erstellen").open(&mut open).collapsible(false).show(ui.ctx(), |ui| {
+        egui::Window::new(t("Repo auf GitHub erstellen", "Create GitHub repo")).open(&mut open).collapsible(false).show(ui.ctx(), |ui| {
             ui.label("Name");
             ui.text_edit_singleline(&mut st.repo_name);
-            ui.label("Beschreibung");
+            ui.label(t("Beschreibung", "Description"));
             ui.text_edit_singleline(&mut st.repo_desc);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut st.repo_public, true, "Öffentlich");
-                ui.selectable_value(&mut st.repo_public, false, "Privat");
+                ui.selectable_value(&mut st.repo_public, true, t("Öffentlich", "Public"));
+                ui.selectable_value(&mut st.repo_public, false, t("Privat", "Private"));
             });
-            if theme::primary_button(ui, "Erstellen & pushen").clicked() && !st.repo_name.trim().is_empty() {
+            if theme::primary_button(ui, t("Erstellen & pushen", "Create & push")).clicked() && !st.repo_name.trim().is_empty() {
                 a.push(GitAction::CreateRepo { name: st.repo_name.trim().to_string(), desc: st.repo_desc.clone(), public: st.repo_public });
                 st.create_open = false;
             }
@@ -184,3 +185,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
 
 // change 001 - Git-Ansicht mit Status, Diff, Commit, Verlauf und Repo-Erstellung
 // change 004 - Git: Branches wechseln/erstellen/loeschen, Fetch, Stash push/pop
+// change 003 - Deutsch und Englisch

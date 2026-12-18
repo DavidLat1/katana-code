@@ -332,3 +332,16 @@ mod tests {
 
 // change 001 - Eingabeleiste mit Slash-Palette, Modell-, Backend- und Permission-Auswahl
 // change 002 - Neu: schlanke Claude-Eingabe, Befehls-Palette mit Beschreibung und Tab, @Datei-Vorschlaege, Chips, runder Senden-Button, Kontext-Ring
+
+#[cfg(test)]
+mod walk_tests {
+    #[test]
+    fn walk_project() {
+        let files = super::walk(std::path::Path::new("."), 20_000);
+        assert!(files.iter().any(|f| f == "src/main.rs"), "{:?}", &files[..files.len().min(5)]);
+        let st = super::InputState::default();
+        st.files.lock().unwrap().files = files;
+        assert!(!st.file_hits("chat").is_empty());
+        assert!(!st.file_hits("").is_empty());
+    }
+}

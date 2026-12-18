@@ -1,4 +1,6 @@
 ﻿//! Chat-Ansicht: virtualisierte Nachrichtenliste mit gecachtem Markdown, Tool-Karten, Diff, Thinking, Permission-Karte.
+use super::i18n::t as tr;
+use super::icons::{self, Icon};
 use super::theme::{self, pal_ui, Palette};
 use crate::core::Block;
 use egui::text::{LayoutJob, TextFormat};
@@ -17,6 +19,10 @@ pub struct PermissionView {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatAction {
     Permission { id: String, allow: bool },
+    /// Send this text (suggestion chip).
+    Suggest(String),
+    /// Re-send the last user message.
+    Retry,
 }
 
 // ---------------------------------------------------------------- Markdown
@@ -209,11 +215,14 @@ pub struct ChatState {
     last_w: f32,
     pub font_size: f32,
     session_key: String,
+    /// Chat mode (no project) changes greeting and suggestions.
+    pub chat_only: bool,
+    streaming_since: Option<f64>,
 }
 
 impl Default for ChatState {
     fn default() -> Self {
-        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new() }
+        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None }
     }
 }
 
@@ -253,6 +262,7 @@ const GAP: f32 = 18.0;
 const COL_MAX: f32 = 780.0;
 
 pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: bool, perm: Option<&PermissionView>) -> Vec<ChatAction> {
+    st.streaming_since = if streaming { st.streaming_since.or(Some(ui.input(|i| i.time))) } else { None };
     let mut actions = Vec::new();
     let p = pal_ui(ui);
     let avail = ui.available_width();
@@ -266,12 +276,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
     st.md.retain(|k, _| *k < blocks.len());
 
     if blocks.is_empty() && perm.is_none() {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
-            ui.label(RichText::new("Wie kann ich helfen?").font(FontId::new(32.0, theme::serif())).color(p.text));
-            ui.add_space(6.0);
-            ui.label(RichText::new("Tippe eine Nachricht oder / für Befehle").color(p.dim));
-        });
+        empty_state(ui, st, &mut actions);
         return actions;
     }
 
@@ -294,7 +299,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
                     let rect = egui::Rect::from_min_size(origin + Vec2::new(x_off, y), Vec2::new(col_w, 10.0));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                     child.set_width(col_w);
-                    render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..]);
+                    render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..], &mut actions);
                     let nh = child.min_rect().height().max(8.0);
                     if (nh - h).abs() > 0.5 { st.heights[i] = nh; dirty = true; }
                 }
@@ -307,7 +312,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
                 if let Some(pv) = perm {
                     permission_card(&mut child, pv, &mut actions);
                 } else {
-                    working_indicator(&mut child);
+                    working_indicator(&mut child, st.streaming_since);
                 }
                 let nh = child.min_rect().height();
                 if (nh - st.extra_h).abs() > 0.5 { st.extra_h = nh; dirty = true; }
@@ -317,12 +322,67 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
     actions
 }
 
-fn working_indicator(ui: &mut egui::Ui) {
+fn working_indicator(ui: &mut egui::Ui, since: Option<f64>) {
     let p = pal_ui(ui);
-    let t = ui.input(|i| i.time);
-    let dots = ((t * 2.5) as usize % 3) + 1;
-    ui.label(RichText::new(format!("✻ Arbeitet{}", ".".repeat(dots))).color(p.accent));
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+    let now = ui.input(|i| i.time);
+    const FRAMES: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
+    let f = FRAMES[((now * 8.0) as usize) % FRAMES.len()];
+    let verbs_de = ["Denkt nach", "Arbeitet", "Tüftelt", "Analysiert", "Schreibt"];
+    let verbs_en = ["Thinking", "Working", "Tinkering", "Analyzing", "Writing"];
+    let secs = since.map(|s| (now - s).max(0.0) as u64).unwrap_or(0);
+    let i = ((secs / 4) as usize) % verbs_de.len();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(f).size(18.0).color(p.accent));
+        ui.label(RichText::new(format!("{}…", if super::i18n::en() { verbs_en[i] } else { verbs_de[i] })).color(p.accent));
+        ui.label(RichText::new(format!("{secs}s · {}", tr("Esc zum Stoppen", "Esc to stop"))).size(12.0).color(p.dim));
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+}
+
+fn empty_state(ui: &mut egui::Ui, st: &ChatState, actions: &mut Vec<ChatAction>) {
+    let p = pal_ui(ui);
+    let hour = {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        // local offset is unknown without extra deps; Central Europe is the main audience
+        ((secs / 3600 + 1) % 24) as u32
+    };
+    let greet = match hour { 5..=10 => tr("Guten Morgen", "Good morning"), 11..=17 => tr("Hallo", "Hello"), _ => tr("Guten Abend", "Good evening") };
+    let sugg: [(&str, &str); 4] = if st.chat_only {
+        [
+            (tr("Erkläre mir ein Konzept einfach", "Explain a concept simply"), tr("Erkläre mir einfach und mit Beispiel, wie ", "Explain simply and with an example how ")),
+            (tr("Hilf mir beim Formulieren", "Help me write something"), tr("Hilf mir, diesen Text klarer zu formulieren: ", "Help me phrase this more clearly: ")),
+            (tr("Brainstorming", "Brainstorm ideas"), tr("Lass uns Ideen sammeln für ", "Let's brainstorm ideas for ")),
+            (tr("Vergleiche zwei Optionen", "Compare two options"), tr("Vergleiche Vor- und Nachteile von ", "Compare the pros and cons of ")),
+        ]
+    } else {
+        [
+            (tr("Erkläre mir dieses Projekt", "Explain this project"), tr("Gib mir einen Überblick über dieses Projekt: Aufbau, wichtigste Dateien und wie man es startet.", "Give me an overview of this project: structure, key files and how to run it.")),
+            (tr("Finde und behebe Bugs", "Find and fix bugs"), tr("Suche in diesem Projekt nach Bugs und behebe die wichtigsten.", "Look for bugs in this project and fix the most important ones.")),
+            (tr("Schreibe Tests", "Write tests"), tr("Schreibe sinnvolle Tests für die wichtigsten Funktionen und führe sie aus.", "Write meaningful tests for the most important functions and run them.")),
+            (tr("CLAUDE.md erstellen", "Create CLAUDE.md"), "/init"),
+        ]
+    };
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.28).max(20.0));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), Sense::hover());
+        icons::paint(ui.painter(), Icon::Sparkle, rect.center(), 34.0, p.accent);
+        ui.add_space(8.0);
+        ui.label(RichText::new(greet).font(FontId::new(34.0, theme::serif())).color(p.text));
+        ui.add_space(4.0);
+        let sub = if st.chat_only { tr("Worüber möchtest du sprechen?", "What would you like to talk about?") } else { tr("Was bauen wir heute?", "What are we building today?") };
+        ui.label(RichText::new(sub).size(15.0).color(p.dim));
+        ui.add_space(22.0);
+        let w = (ui.available_width() - 40.0).clamp(280.0, 640.0);
+        ui.allocate_ui(egui::vec2(w, 120.0), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                for (label, text) in sugg {
+                    let b = egui::Button::new(RichText::new(label).size(13.0).color(p.text)).fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(18).min_size(egui::vec2(0.0, 34.0));
+                    if ui.add(b).clicked() { actions.push(ChatAction::Suggest(text.to_string())); }
+                }
+            });
+        });
+    });
 }
 
 fn permission_card(ui: &mut egui::Ui, pv: &PermissionView, actions: &mut Vec<ChatAction>) {
@@ -334,16 +394,16 @@ fn permission_card(ui: &mut egui::Ui, pv: &PermissionView, actions: &mut Vec<Cha
         .inner_margin(14)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("Erlaubnis erforderlich: {}", pv.tool)).strong().color(p.accent));
+            ui.label(RichText::new(format!("{} {}", tr("Claude möchte ausführen:", "Claude wants to run:"), pv.tool)).strong().color(p.accent));
             let summary = tool_summary(&pv.tool, &pv.input);
             let text = if summary.is_empty() { serde_json::to_string_pretty(&pv.input).unwrap_or_default() } else { summary };
             let (t, _) = truncate_lines(&text, 12, 1500);
             code_frame(ui, p, |ui| { ui.label(RichText::new(t).monospace()); });
             ui.horizontal(|ui| {
-                if theme::primary_button(ui, "Erlauben").clicked() {
+                if theme::primary_button(ui, tr("Erlauben", "Allow")).clicked() {
                     actions.push(ChatAction::Permission { id: pv.id.clone(), allow: true });
                 }
-                if ui.button("Ablehnen").clicked() {
+                if ui.button(tr("Ablehnen", "Deny")).clicked() {
                     actions.push(ChatAction::Permission { id: pv.id.clone(), allow: false });
                 }
             });
@@ -357,17 +417,36 @@ fn code_frame(ui: &mut egui::Ui, p: &Palette, f: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, key: (bool, i32), live_last: bool, _all: &[Block]) {
+#[allow(clippy::too_many_arguments)]
+fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, key: (bool, i32), live_last: bool, all: &[Block], actions: &mut Vec<ChatAction>) {
     let p = pal_ui(ui);
     match b {
-        Block::User(t) => {
-            egui::Frame::new().fill(p.user_bg).corner_radius(14).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(t.as_str()).size(st.font_size));
+        Block::User(text) => {
+            let w = ui.available_width();
+            let fs = st.font_size;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.set_max_width(w);
+                egui::Frame::new().fill(p.user_bg).corner_radius(16).inner_margin(egui::Margin::symmetric(16, 11)).show(ui, |ui| {
+                    ui.set_max_width(w * 0.82);
+                    ui.add(egui::Label::new(RichText::new(text.as_str()).size(fs)).wrap());
+                });
             });
         }
-        Block::Assistant(t) => {
-            markdown(ui, st, idx, t, key, p);
+        Block::Assistant(text) => {
+            markdown(ui, st, idx, text, key, p);
+            // actions under a finished answer (end of turn)
+            let turn_end = !live_last && all.get(idx + 1).map_or(true, |n| matches!(n, Block::User(_)));
+            if turn_end {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if icons::button(ui, Icon::Copy, 24.0, tr("Antwort kopieren", "Copy answer")).clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                    if idx + 1 == all.len() && icons::button(ui, Icon::Clock, 24.0, tr("Erneut senden", "Retry")).clicked() {
+                        actions.push(ChatAction::Retry);
+                    }
+                });
+            }
             if live_last {
                 let on = (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
                 ui.label(RichText::new(if on { "▍" } else { " " }).color(p.accent));
@@ -376,7 +455,7 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
         }
         Block::Thinking(t) => {
             let open = st.open.entry(idx).or_insert(false);
-            let head = format!("{}  {}", if *open { "▾" } else { "▸" }, if live_last { "Denkt nach…" } else { "Gedankengang" });
+            let head = format!("{}  {}", if *open { "▾" } else { "▸" }, if live_last { tr("Denkt nach…", "Thinking…") } else { tr("Gedankengang", "Thought process") });
             if ui.add(egui::Label::new(RichText::new(head).italics().color(p.dim)).sense(Sense::click())).clicked() {
                 *open = !*open;
             }
@@ -386,7 +465,7 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(s).italics().color(p.dim).size(st.font_size * 0.92));
-                        if cut { ui.label(RichText::new("… gekürzt").small().color(p.dim)); }
+                        if cut { ui.label(RichText::new(tr("… gekürzt", "… truncated")).small().color(p.dim)); }
                     });
                 });
             }
@@ -428,14 +507,14 @@ fn markdown(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, text: &str, key: 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(if lang.is_empty() { "text" } else { lang.as_str() }).small().color(p.dim));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::flat_button(ui, RichText::new("Kopieren").small().color(p.dim)).clicked() {
+                            if theme::flat_button(ui, RichText::new(tr("Kopieren", "Copy")).small().color(p.dim)).clicked() {
                                 ui.ctx().copy_text(text.clone());
                             }
                         });
                     });
                     let (t, cut) = truncate_lines(text, 600, 60_000);
                     ui.add(egui::Label::new(RichText::new(t).monospace()).wrap());
-                    if cut { ui.label(RichText::new("… gekürzt (Kopieren übernimmt alles)").small().color(p.dim)); }
+                    if cut { ui.label(RichText::new(tr("… gekürzt (Kopieren übernimmt alles)", "… truncated (Copy takes everything)")).small().color(p.dim)); }
                 });
             }
         }
@@ -494,7 +573,7 @@ fn tool_card(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, name: &str, inpu
             ui.label(RichText::new(&one_line).color(p.dim).monospace().size(st.font_size * 0.85));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(if open { "▾" } else { "▸" }).color(p.dim));
-                let (txt, col) = if pending { (if live { "läuft" } else { "…" }, p.yellow) } else if is_error { ("Fehler", p.red) } else { ("✓", p.green) };
+                let (txt, col) = if pending { (if live { tr("läuft", "running") } else { "…" }, p.yellow) } else if is_error { (tr("Fehler", "Error"), p.red) } else { ("✓", p.green) };
                 ui.label(RichText::new(txt).small().color(col));
             });
         });
@@ -540,7 +619,7 @@ fn tool_body(ui: &mut egui::Ui, p: &Palette, name: &str, input: &serde_json::Val
             let (t, cut) = truncate_lines(out, 80, 8000);
             code_frame(ui, p, |ui| {
                 ui.add(egui::Label::new(RichText::new(t).monospace().color(if is_error { p.red } else { p.text })).wrap());
-                if cut { ui.label(RichText::new("… Ausgabe gekürzt").small().color(p.dim)); }
+                if cut { ui.label(RichText::new(tr("… Ausgabe gekürzt", "… output truncated")).small().color(p.dim)); }
             });
         }
     }
@@ -565,8 +644,9 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
                 ui.painter().galley(rect.min + Vec2::new(8.0, 1.0), galley, Color32::PLACEHOLDER);
             }
         }
-        if shown >= MAX { ui.label(RichText::new("  … Diff gekürzt").small().color(p.dim)); }
+        if shown >= MAX { ui.label(RichText::new(tr("  … Diff gekürzt", "  … diff truncated")).small().color(p.dim)); }
     });
 }
 
 // change 001 - chat.rs: virtualisierte Liste, Markdown-Cache, Tool-Karten, Diff, Permission-Karte
+// change 002 - Begruessung mit Vorschlaegen, Nutzer-Blase rechts, Kopieren und Erneut-senden unter Antworten, Claude-Animation mit Sekunden, Deutsch und Englisch
