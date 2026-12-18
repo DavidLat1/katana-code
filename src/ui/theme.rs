@@ -211,7 +211,20 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
         .inner_margin(Margin::same(12))
 }
 
+/// Snaps a coordinate to the physical pixel grid. Centered columns otherwise land on half pixels
+/// (odd window widths) and text and lines get smeared.
+pub fn snap(ui: &egui::Ui, v: f32) -> f32 {
+    let ppp = ui.ctx().pixels_per_point();
+    (v * ppp).round() / ppp
+}
+
+/// Space to add so that the next widget starts `pad` further right, on a whole pixel.
+pub fn snapped_pad(ui: &egui::Ui, pad: f32) -> f32 {
+    let x = ui.cursor().min.x;
+    (snap(ui, x + pad) - x).max(0.0)
+}
 // change 001 - theme.rs: Paletten, Fonts, apply, Button-Helper
 // change 002 - Schaerfere Schrift: kein Subpixel-Binning, Segoe UI Symbol als Fallback fuer Icons
 // change 003 - Theme fest setzen statt dem System-Theme zu folgen - Akzentfarben greifen jetzt ueberall
 // change 004 - Schiebereglerspur sichtbar und mit Akzentfarbe gefuellt
+// change 005 - snap und snapped_pad - zentrierte Spalten auf ganze Pixel

@@ -2,7 +2,7 @@
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, Stop, Copy, Check, Clock, Sparkle, Terminal }
+pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal }
 
 pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
     let s = size / 16.0; // design grid: 16x16
@@ -52,6 +52,11 @@ pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
             p.line_segment([at(8.0, 13.0), at(8.0, 3.5)], w);
             p.add(Shape::line(vec![at(3.5, 8.0), at(8.0, 3.5), at(12.5, 8.0)], w));
         }
+        Icon::ArrowDown => {
+            let w = Stroke::new(st.width * 1.25, col);
+            p.line_segment([at(8.0, 3.0), at(8.0, 12.5)], w);
+            p.add(Shape::line(vec![at(3.5, 8.0), at(8.0, 12.5), at(12.5, 8.0)], w));
+        }
         Icon::Stop => {
             p.rect_filled(Rect::from_center_size(c, vec2(7.0 * s, 7.0 * s)), 1.5 * s, col);
         }
@@ -95,3 +100,4 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, tip: &str) -> egui::Resp
 }
 
 // change 001 - icons.rs: eigene Vektor-Icons statt unzuverlaessiger Font-Glyphen
+// change 002 - ArrowDown

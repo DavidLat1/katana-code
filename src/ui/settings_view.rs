@@ -62,10 +62,10 @@ pub fn backend_label(b: &BackendKind) -> &'static str {
 pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<SettingsAction> {
     let mut a = Vec::new();
     let p = theme::pal_ui(ui);
-    let w = ui.available_width().min(720.0);
+    let w = ui.available_width().min(720.0).round();
     let pad = ((ui.available_width() - w) / 2.0).max(0.0);
     ui.horizontal(|ui| {
-        ui.add_space(pad);
+        ui.add_space(theme::snapped_pad(ui, pad));
         ui.vertical(|ui| {
             ui.set_width(w);
             ui.add_space(18.0);
@@ -177,3 +177,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 
 // change 001 - Einstellungsansicht
 // change 002 - Komplett neu: Karten-Layout, Sprache Deutsch/Englisch, Standard-Verbindung, Modell, Berechtigungen, Tastenkuerzel, Ueber
+// change 003 - Spalte auf ganze Pixel

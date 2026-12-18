@@ -218,11 +218,13 @@ pub struct ChatState {
     /// Chat mode (no project) changes greeting and suggestions.
     pub chat_only: bool,
     streaming_since: Option<f64>,
+    /// Scroll offset to apply on the next frame (jump-to-bottom button).
+    jump_to: Option<f32>,
 }
 
 impl Default for ChatState {
     fn default() -> Self {
-        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None }
+        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None, jump_to: None }
     }
 }
 
@@ -265,7 +267,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
     st.streaming_since = if streaming { st.streaming_since.or(Some(ui.input(|i| i.time))) } else { None };
     let mut actions = Vec::new();
     let avail = ui.available_width();
-    let col_w = (avail - 40.0).clamp(200.0, COL_MAX);
+    let col_w = (avail - 40.0).clamp(200.0, COL_MAX).round();
     let x_off = ((avail - col_w) / 2.0).max(0.0);
     if (avail - st.last_w).abs() > 1.0 {
         st.last_w = avail;
@@ -281,9 +283,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
 
     let style_key = (ui.visuals().dark_mode, (st.font_size * 10.0) as i32);
     let mut dirty = false;
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .stick_to_bottom(true)
+    let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
+    if let Some(off) = st.jump_to.take() { area = area.vertical_scroll_offset(off); }
+    let out = area
         .show_viewport(ui, |ui, viewport| {
             let n_extra = if perm.is_some() || streaming { 1 } else { 0 };
             let total: f32 = st.heights.iter().map(|h| h + GAP).sum::<f32>() + if n_extra > 0 { st.extra_h + GAP } else { 0.0 } + 24.0;
@@ -295,7 +297,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
             for i in 0..blocks.len() {
                 let h = st.heights[i];
                 if y + h >= vmin && y <= vmax {
-                    let rect = egui::Rect::from_min_size(origin + Vec2::new(x_off, y), Vec2::new(col_w, 10.0));
+                    let min = egui::pos2(theme::snap(ui, origin.x + x_off), theme::snap(ui, origin.y + y));
+                    let rect = egui::Rect::from_min_size(min, Vec2::new(col_w, 10.0));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                     child.set_width(col_w);
                     render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..], &mut actions);
@@ -305,7 +308,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
                 y += st.heights[i] + GAP;
             }
             if n_extra > 0 {
-                let rect = egui::Rect::from_min_size(origin + Vec2::new(x_off, y), Vec2::new(col_w, 10.0));
+                let min = egui::pos2(theme::snap(ui, origin.x + x_off), theme::snap(ui, origin.y + y));
+                let rect = egui::Rect::from_min_size(min, Vec2::new(col_w, 10.0));
                 let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
                 child.set_width(col_w);
                 if let Some(pv) = perm {
@@ -317,6 +321,27 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
                 if (nh - st.extra_h).abs() > 0.5 { st.extra_h = nh; dirty = true; }
             }
         });
+
+    // Scrolled up: round button that jumps back to the newest message.
+    let max_off = (out.content_size.y - out.inner_rect.height()).max(0.0);
+    let away = max_off - out.state.offset().y;
+    if away > 120.0 {
+        let p = pal_ui(ui);
+        let c = egui::pos2(theme::snap(ui, out.inner_rect.center().x), theme::snap(ui, out.inner_rect.max.y - 30.0));
+        let rect = egui::Rect::from_center_size(c, Vec2::splat(36.0));
+        let r = ui.interact(rect, ui.make_persistent_id("kt_to_bottom"), Sense::click())
+            .on_hover_text(tr("Zur neuesten Nachricht", "Jump to latest"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let painter = ui.painter();
+        painter.circle_filled(c + Vec2::new(0.0, 2.0), 18.0, egui::Color32::from_black_alpha(40));
+        painter.circle_filled(c, 18.0, if r.hovered() { p.card_hover } else { p.card });
+        painter.circle_stroke(c, 18.0, Stroke::new(1.0, p.border));
+        icons::paint(painter, Icon::ArrowDown, c, 16.0, p.text);
+        if r.clicked() {
+            st.jump_to = Some(max_off);
+            ui.ctx().request_repaint();
+        }
+    }
     if dirty { ui.ctx().request_repaint(); }
     actions
 }
@@ -649,3 +674,5 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 
 // change 001 - chat.rs: virtualisierte Liste, Markdown-Cache, Tool-Karten, Diff, Permission-Karte
 // change 002 - Begruessung mit Vorschlaegen, Nutzer-Blase rechts, Kopieren und Erneut-senden unter Antworten, Claude-Animation mit Sekunden, Deutsch und Englisch
+// change 003 - Chat-Spalte auf ganze Pixel - Fix fuer unscharfen Text im Fenstermodus
+// change 004 - Button zum neuesten Beitrag springen wenn hochgescrollt

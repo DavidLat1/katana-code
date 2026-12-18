@@ -636,10 +636,10 @@ impl eframe::App for App {
                 project: if self.settings.code_mode { project.as_deref() } else { None },
                 recent: &self.settings.recent_projects, maximized: maxi, total_tokens,
             };
-            let r = egui::Panel::left("sidebar").default_size(self.settings.sidebar_width).size_range(230.0..=440.0).resizable(true)
+            let r = egui::Panel::left("sidebar").default_size(self.settings.sidebar_width.round()).size_range(230.0..=440.0).resizable(true)
                 .frame(egui::Frame::new().fill(p.sidebar).inner_margin(egui::Margin { left: 10, right: 10, top: 4, bottom: 0 }))
                 .show(ui, |ui| { side_actions = sidebar::show(ui, &mut self.side, &inp); });
-            let w = r.response.rect.width();
+            let w = r.response.rect.width().round();
             if (w - self.settings.sidebar_width).abs() > 1.0 { self.settings.sidebar_width = w; self.settings_dirty = true; }
         }
 
@@ -708,7 +708,7 @@ impl eframe::App for App {
                         let w = (avail - 40.0).clamp(200.0, 780.0).round();
                         let pad = ((avail - w) / 2.0).max(0.0).round();
                         ui.horizontal(|ui| {
-                            ui.add_space(pad);
+                            ui.add_space(theme::snapped_pad(ui, pad));
                             ui.vertical(|ui| { ui.set_width(w); input_actions = input::show(ui, &mut self.input, &info); });
                         });
                     });
@@ -840,3 +840,4 @@ impl eframe::App for App {
 // change 009 - Fix: @ auf deutscher Tastatur (AltGr+Q) hat die App beendet - egui-Quit-Kuerzel und egui-Zoom deaktiviert
 // change 010 - Pull Requests, Drag und Drop von Dateien, Fenstertitel, Taskleisten-Hinweis wenn Claude fertig ist
 // change 011 - Claude-CLI-Sessions unter Zuletzt (Hintergrund-Scan), Eingabefeld so schmal wie die Chat-Spalte
+// change 013 - Eingabefeld und Seitenleiste auf ganze Pixel
