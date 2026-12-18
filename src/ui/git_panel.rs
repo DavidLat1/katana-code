@@ -1,5 +1,5 @@
 ﻿//! Git-Ansicht: Status, Diff, Commit, Push/Pull, Log, Repo auf GitHub erstellen.
-use crate::git::ops::{FileEntry, GitStatus, LogEntry};
+use crate::git::ops::{Branch, FileEntry, GitStatus, LogEntry, StashEntry};
 use crate::ui::theme;
 use egui::RichText;
 
@@ -17,6 +17,9 @@ pub struct GitViewState {
     pub repo_name: String,
     pub repo_desc: String,
     pub repo_public: bool,
+    pub branches: Vec<Branch>,
+    pub stashes: Vec<StashEntry>,
+    pub new_branch: String,
 }
 
 pub enum GitAction {
@@ -31,6 +34,12 @@ pub enum GitAction {
     Push,
     Pull,
     Init,
+    Checkout(String),
+    CreateBranch(String),
+    DeleteBranch(String),
+    Fetch,
+    StashPush,
+    StashPop,
     CreateRepo { name: String, desc: String, public: bool },
 }
 
@@ -64,6 +73,27 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
             if s.ahead > 0 || s.behind > 0 { ui.label(format!("↑{} ↓{}", s.ahead, s.behind)); }
             if ui.button("Pull").clicked() { a.push(GitAction::Pull); }
             if ui.button("Push").clicked() { a.push(GitAction::Push); }
+            if ui.button("Fetch").clicked() { a.push(GitAction::Fetch); }
+            if ui.button("Stash").on_hover_text("Änderungen (inkl. neuer Dateien) zwischenspeichern").clicked() { a.push(GitAction::StashPush); }
+            if !st.stashes.is_empty() && ui.button(format!("Stash pop ({})", st.stashes.len())).on_hover_text(st.stashes[0].message.clone()).clicked() { a.push(GitAction::StashPop); }
+        });
+        ui.collapsing(format!("Branches ({})", st.branches.iter().filter(|b| !b.remote).count()), |ui| {
+            for b in st.branches.iter().filter(|b| !b.remote) {
+                ui.horizontal(|ui| {
+                    if b.current { ui.label(RichText::new(format!("● {}", b.name)).strong().color(p.accent)); }
+                    else {
+                        if ui.link(&b.name).on_hover_text("Auschecken").clicked() { a.push(GitAction::Checkout(b.name.clone())); }
+                        if ui.small_button("🗑").on_hover_text("Branch löschen (nur wenn gemerged)").clicked() { a.push(GitAction::DeleteBranch(b.name.clone())); }
+                    }
+                    if let Some(u) = &b.upstream { ui.label(RichText::new(u).small().color(p.dim)); }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut st.new_branch).hint_text("Neuer Branch").desired_width(160.0));
+                if ui.button("Erstellen").clicked() && !st.new_branch.trim().is_empty() {
+                    a.push(GitAction::CreateBranch(st.new_branch.trim().to_string())); st.new_branch.clear();
+                }
+            });
         });
         ui.separator();
         egui::ScrollArea::vertical().id_salt("git_files").max_height(240.0).show(ui, |ui| {
@@ -153,3 +183,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut GitViewState) -> Vec<GitAction> {
 }
 
 // change 001 - Git-Ansicht mit Status, Diff, Commit, Verlauf und Repo-Erstellung
+// change 004 - Git: Branches wechseln/erstellen/loeschen, Fetch, Stash push/pop

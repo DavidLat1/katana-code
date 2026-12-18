@@ -5,3 +5,4 @@ pub mod chat;
 pub mod input;
 pub mod git_panel;
 pub mod settings_view;
+pub mod titlebar;

@@ -13,6 +13,7 @@ futures-util = "0.3.34"
 keyring = { version = "3", features = ["windows-native"] }
 regex = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
+rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "process", "io-util", "sync", "macros", "time", "fs"] }

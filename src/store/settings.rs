@@ -23,6 +23,11 @@ pub struct Settings {
     pub claude_cli_path: Option<PathBuf>,
     pub window_width: f32,
     pub window_height: f32,
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    pub maximized: bool,
+    pub sidebar_width: f32,
+    pub sidebar_open: bool,
     /// Platzhalter: Aktion -> Tastenkuerzel (z.B. "new_session" -> "Ctrl+N").
     pub hotkeys: std::collections::BTreeMap<String, String>,
 }
@@ -39,6 +44,11 @@ impl Default for Settings {
             claude_cli_path: None,
             window_width: 1280.0,
             window_height: 800.0,
+            window_x: None,
+            window_y: None,
+            maximized: false,
+            sidebar_width: 270.0,
+            sidebar_open: true,
             hotkeys: std::collections::BTreeMap::new(),
         }
     }
@@ -181,3 +191,4 @@ mod tests {
 }
 
 // change 001 - Settings, atomic_write, API-Key via keyring mit Datei-Fallback, CLI-Login-Erkennung
+// change 002 - Felder fuer Fensterposition, Maximiert-Status, Seitenleiste

@@ -8,17 +8,24 @@ mod ui;
 use crate::core::*;
 use crate::git::{ops, repo};
 use crate::store::{sessions::Store, settings::{self, Settings}};
-use crate::ui::{chat, git_panel, input, settings_view, sidebar, theme};
+use crate::ui::{chat, git_panel, input, settings_view, sidebar, theme, titlebar};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
     let s = Settings::load();
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size([s.window_width.max(900.0), s.window_height.max(600.0)])
+        .with_min_inner_size([760.0, 520.0])
+        .with_decorations(false)
+        .with_maximized(s.maximized)
+        .with_title("Katana Code");
+    if let (Some(x), Some(y)) = (s.window_x, s.window_y) {
+        if (-4000.0..8000.0).contains(&x) && (-50.0..4000.0).contains(&y) { vp = vp.with_position([x, y]); }
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([s.window_width.max(900.0), s.window_height.max(600.0)])
-            .with_title("Katana Code"),
+        viewport: vp,
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
@@ -49,8 +56,14 @@ struct Live {
     dirty: bool,
 }
 
+type GitSnap = (ops::GitStatus, Vec<ops::LogEntry>, Vec<ops::Branch>, Vec<ops::StashEntry>);
+
+fn snapshot(cwd: &std::path::Path) -> anyhow::Result<GitSnap> {
+    Ok((ops::status(cwd)?, ops::log(cwd, 50).unwrap_or_default(), ops::branches(cwd).unwrap_or_default(), ops::stash_list(cwd).unwrap_or_default()))
+}
+
 enum GitMsg {
-    Refreshed(Box<Result<(ops::GitStatus, Vec<ops::LogEntry>), String>>),
+    Refreshed(Box<Result<GitSnap, String>>),
     Diff(String, String),
     Info(String),
     Message(String),
@@ -71,6 +84,7 @@ struct App {
     git_rx: Receiver<GitMsg>,
     ctx: egui::Context,
     last_save: std::time::Instant,
+    settings_dirty: bool,
 }
 
 impl App {
@@ -82,7 +96,7 @@ impl App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: true, ..Default::default() },
-            git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings,
+            git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
@@ -105,6 +119,38 @@ impl App {
         self.live.push(Live { rec: crate::store::sessions::new_record(cfg), rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false });
         self.active = Some(self.live.len() - 1);
         self.git.status = None;
+    }
+
+    /// Projektordner wählen: leere Session übernimmt ihn, sonst startet eine neue Session im Ordner.
+    fn set_project(&mut self, dir: PathBuf) {
+        self.settings.add_recent_project(&dir);
+        self.settings_dirty = true;
+        let reuse = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.rec.blocks.is_empty() && l.handle.is_none() && !l.running);
+        if reuse { let i = self.active.unwrap(); self.live[i].rec.cfg.cwd = dir; } else { self.new_session(); }
+        self.side.view = sidebar::View::Chat;
+        self.git.status = None; self.git.diff.clear();
+    }
+
+    fn pick_project(&mut self) {
+        if let Some(d) = rfd::FileDialog::new().set_title("Projektordner wählen").set_directory(self.cwd()).pick_folder() { self.set_project(d); }
+    }
+
+    /// Fenstergröße/-position/Maximiert-Status merken (wird beim nächsten Start wiederhergestellt).
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let (inner, outer, maxi, mini) = ctx.input(|i| { let v = i.viewport(); (v.inner_rect, v.outer_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false)) });
+        if mini { return; }
+        if maxi != self.settings.maximized { self.settings.maximized = maxi; self.settings_dirty = true; }
+        if maxi { return; }
+        if let Some(r) = inner {
+            if r.width() >= 300.0 && r.height() >= 300.0 && ((r.width() - self.settings.window_width).abs() > 1.0 || (r.height() - self.settings.window_height).abs() > 1.0) {
+                self.settings.window_width = r.width(); self.settings.window_height = r.height(); self.settings_dirty = true;
+            }
+        }
+        if let Some(o) = outer {
+            if o.min.x > -10000.0 && o.min.y > -10000.0 && (self.settings.window_x.map_or(true, |x| (x - o.min.x).abs() > 1.0) || self.settings.window_y.map_or(true, |y| (y - o.min.y).abs() > 1.0)) {
+                self.settings.window_x = Some(o.min.x); self.settings.window_y = Some(o.min.y); self.settings_dirty = true;
+            }
+        }
     }
 
     fn open_saved(&mut self, id: &str) {
@@ -190,6 +236,7 @@ impl App {
     fn autosave(&mut self) {
         if self.last_save.elapsed().as_secs() < 2 { return; }
         self.last_save = std::time::Instant::now();
+        if self.settings_dirty { if self.settings.save().is_ok() { self.settings_dirty = false; } }
         for l in &mut self.live {
             if l.dirty && !l.rec.blocks.is_empty() && !l.running {
                 l.rec.updated_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -204,7 +251,7 @@ impl App {
         self.git.busy = true;
         std::thread::spawn(move || {
             let r = if !ops::is_repo(&cwd) { Err("NOT_REPO".to_string()) } else {
-                ops::status(&cwd).map_err(|e| e.to_string()).map(|s| (s, ops::log(&cwd, 50).unwrap_or_default()))
+                snapshot(&cwd).map_err(|e| e.to_string())
             };
             let _ = tx.send(GitMsg::Refreshed(Box::new(r))); ctx.request_repaint();
         });
@@ -216,7 +263,7 @@ impl App {
         std::thread::spawn(move || {
             let m = match f(&cwd) { Ok(s) => s, Err(e) => format!("Fehler: {e}") };
             let _ = tx.send(GitMsg::Info(m));
-            if let Ok(s) = ops::status(&cwd) { let _ = tx.send(GitMsg::Refreshed(Box::new(Ok((s, ops::log(&cwd, 50).unwrap_or_default()))))); }
+            if let Ok(s) = snapshot(&cwd) { let _ = tx.send(GitMsg::Refreshed(Box::new(Ok(s)))); }
             ctx.request_repaint();
         });
     }
@@ -230,6 +277,12 @@ impl App {
             G::StageAll => self.git_op(|c| ops::stage_all(c).map(|_| String::new())),
             G::Discard(p) => self.git_op(move |c| ops::discard(c, &p).map(|_| format!("{p} zurückgesetzt"))),
             G::Commit(m) => { self.git.message.clear(); self.git_op(move |c| ops::commit(c, &m, false)) }
+            G::Checkout(n) => self.git_op(move |c| ops::checkout(c, &n).map(|_| format!("Auf {n} gewechselt"))),
+            G::CreateBranch(n) => self.git_op(move |c| ops::create_branch(c, &n, true).map(|_| format!("Branch {n} erstellt"))),
+            G::DeleteBranch(n) => self.git_op(move |c| ops::delete_branch(c, &n, false).map(|_| format!("Branch {n} gelöscht"))),
+            G::Fetch => self.git_op(|c| ops::fetch(c)),
+            G::StashPush => self.git_op(|c| ops::stash_push(c, None, true)),
+            G::StashPop => self.git_op(|c| ops::stash_pop(c)),
             G::Push => self.git_op(|c| ops::push(c)),
             G::Pull => self.git_op(|c| ops::pull(c)),
             G::Init => self.git_op(|c| ops::init(c).map(|_| "Repository initialisiert".into())),
@@ -270,7 +323,7 @@ impl App {
             self.git.busy = false;
             match m {
                 GitMsg::Refreshed(r) => match *r {
-                    Ok((s, l)) => { self.git.status = Some(s); self.git.log = l; self.git.not_repo = false; }
+                    Ok((s, l, b, st)) => { self.git.status = Some(s); self.git.log = l; self.git.branches = b; self.git.stashes = st; self.git.not_repo = false; }
                     Err(e) => { self.git.status = None; self.git.not_repo = e == "NOT_REPO"; if !self.git.not_repo { self.git.info = e; } }
                 },
                 GitMsg::Diff(t, d) => { self.git.diff_title = t; self.git.diff = d; }
@@ -285,7 +338,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         self.poll_backend();
         self.poll_git();
+        self.track_window(ui.ctx());
         self.autosave();
+        let (k_new, k_set, k_side, k_open, k_git) = ui.input_mut(|i| (
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::N), i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma),
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::B), i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G)));
 
         // Sidebar-Daten (nur Metadaten, günstig)
         let mut items: Vec<sidebar::SessionItem> = self.store.list_index().into_iter()
@@ -299,10 +357,37 @@ impl eframe::App for App {
         let active_id = self.active.map(|i| self.live[i].rec.id.clone());
 
         let p = theme::pal_ui(ui);
+        // Titelleiste (macOS-Stil)
+        let (t_title, t_proj) = self.active.and_then(|i| self.live.get(i))
+            .map(|l| (l.rec.title.clone(), l.rec.cfg.cwd.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())).unwrap_or_default();
+        let maxi = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let recent = self.settings.recent_projects.clone();
+        let mut title_actions = vec![];
+        egui::Panel::top("titlebar").exact_size(titlebar::HEIGHT).resizable(false)
+            .frame(egui::Frame::new().fill(p.sidebar))
+            .show(ui, |ui| { title_actions = titlebar::show(ui, &t_title, &t_proj, &recent, maxi); });
+        let mut pick = k_open;
+        for a in title_actions {
+            match a {
+                titlebar::TitleAction::PickProject => pick = true,
+                titlebar::TitleAction::OpenRecent(d) => self.set_project(d),
+                titlebar::TitleAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
+            }
+        }
+        if k_side { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
+        if pick { self.pick_project(); }
+        if k_new { self.new_session(); self.side.view = sidebar::View::Chat; }
+        if k_set { self.side.view = sidebar::View::Settings; self.settings.sidebar_open = true; }
+        if k_git { self.side.view = sidebar::View::Git; self.refresh_git(); }
+
         let mut side_actions = vec![];
-        egui::Panel::left("sidebar").exact_size(270.0).resizable(false)
-            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(8.0))
-            .show_inside(ui, |ui| { side_actions = sidebar::show(ui, &mut self.side, &items, active_id.as_deref()); });
+        if self.settings.sidebar_open {
+            let r = egui::Panel::left("sidebar").default_size(self.settings.sidebar_width).size_range(210.0..=440.0).resizable(true)
+                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(8.0))
+                .show(ui, |ui| { side_actions = sidebar::show(ui, &mut self.side, &items, active_id.as_deref()); });
+            let w = r.response.rect.width();
+            if (w - self.settings.sidebar_width).abs() > 1.0 { self.settings.sidebar_width = w; self.settings_dirty = true; }
+        }
         for a in side_actions {
             match a {
                 sidebar::SidebarAction::NewSession => { self.new_session(); self.side.view = sidebar::View::Chat; }
@@ -319,14 +404,14 @@ impl eframe::App for App {
         let mut chat_actions = vec![];
         let mut git_actions = vec![];
         let mut set_actions = vec![];
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(24, 8))).show_inside(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(24, 8))).show(ui, |ui| {
             match self.side.view {
                 sidebar::View::Chat => {
                     let l = &self.live[idx];
-                    egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 8))).show_inside(ui, |ui| {
+                    egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 8))).show(ui, |ui| {
                         input_actions = input::show(ui, &mut self.input, &l.slash, l.running, &l.rec.cfg.model, &l.rec.cfg.backend, &l.rec.cfg.permission_mode);
                     });
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                         self.chat.set_session(&l.rec.id);
                         self.chat.font_size = self.settings.font_size;
                         chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perm.as_ref());
@@ -345,9 +430,9 @@ impl eframe::App for App {
             match a {
                 input::InputAction::Send(t) => self.send(t),
                 input::InputAction::Stop => { let l = &mut self.live[idx]; if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::Interrupt); } l.running = false; }
-                input::InputAction::SetModel(m) => { self.live[idx].rec.cfg.model = m.clone(); self.settings.default_model = m; self.restart(idx); }
-                input::InputAction::SetBackend(b) => { self.live[idx].rec.cfg.backend = b.clone(); self.settings.default_backend = b; self.restart(idx); }
-                input::InputAction::SetPermission(m) => { self.live[idx].rec.cfg.permission_mode = m.clone(); self.settings.default_permission_mode = m; self.restart(idx); }
+                input::InputAction::SetModel(m) => { self.live[idx].rec.cfg.model = m.clone(); self.settings.default_model = m; self.settings_dirty = true; self.restart(idx); }
+                input::InputAction::SetBackend(b) => { self.live[idx].rec.cfg.backend = b.clone(); self.settings.default_backend = b; self.settings_dirty = true; self.restart(idx); }
+                input::InputAction::SetPermission(m) => { self.live[idx].rec.cfg.permission_mode = m.clone(); self.settings.default_permission_mode = m; self.settings_dirty = true; self.restart(idx); }
             }
         }
         for a in git_actions { self.handle_git(a); }
@@ -375,3 +460,5 @@ impl eframe::App for App {
 // change 001 - Grundgeruest: eframe 0.38 Trait-Methode ui statt update
 // change 002 - Hauptanwendung: Sessions, Backends, Git, Einstellungen verdrahtet
 // change 001 - Renderer: DX12/GL statt Vulkan erzwingen - Vulkan-Treiber verursachte Access Violation im Release
+// change 003 - Eigene Titelleiste (macOS-Stil), Fenster-Zustand und Seitenleisten-Breite persistent, Projektordner-Dialog, Tastenkuerzel Strg+N Strg+, Strg+B Strg+O Strg+Shift+G
+// change 004 - Git: Branches wechseln/erstellen/loeschen, Fetch, Stash push/pop
