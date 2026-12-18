@@ -21,6 +21,10 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
             // recompute the client area with the new rule
             SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        // Windows 11: rounded corners and the system shadow (Windows 10 ignores this attribute).
+        use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+        let pref = DWMWCP_ROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const _ as *const core::ffi::c_void, std::mem::size_of_val(&pref) as u32);
     }
 }
 
@@ -47,3 +51,4 @@ unsafe extern "system" fn subclass_proc(
 }
 
 // change 001 - WM_NCCALCSIZE selbst beantworten - Fix fuer unscharfes Bild im Fenstermodus (winit 1px-Schatten-Hack)
+// change 002 - abgerundete Fensterecken unter Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE)
