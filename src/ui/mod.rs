@@ -10,3 +10,4 @@ pub mod i18n;
 pub mod icons;
 pub mod commands;
 pub mod toast;
+pub mod win_fix;

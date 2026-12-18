@@ -2006,6 +2006,7 @@ dependencies = [
  "egui_commonmark",
  "futures-util",
  "keyring",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "rfd",
@@ -2013,6 +2014,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

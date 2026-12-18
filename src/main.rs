@@ -115,6 +115,7 @@ impl App {
         // egui quits on Ctrl+Q by default. On German keyboards AltGr is Ctrl+Alt, so typing @ (AltGr+Q) closed the app.
         // Keyboard zoom is ours too (font size), so egui must not scale the whole UI on Ctrl +/-.
         cc.egui_ctx.options_mut(|o| { o.quit_shortcuts.clear(); o.zoom_with_keyboard = false; });
+        crate::ui::win_fix::install(cc);
         theme::apply(&cc.egui_ctx, settings.theme == settings::Theme::Dark, settings.font_size);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
         let (git_tx, git_rx) = channel();
@@ -841,3 +842,4 @@ impl eframe::App for App {
 // change 010 - Pull Requests, Drag und Drop von Dateien, Fenstertitel, Taskleisten-Hinweis wenn Claude fertig ist
 // change 011 - Claude-CLI-Sessions unter Zuletzt (Hintergrund-Scan), Eingabefeld so schmal wie die Chat-Spalte
 // change 013 - Eingabefeld und Seitenleiste auf ganze Pixel
+// change 012 - win_fix installieren - Fenstermodus wieder scharf
