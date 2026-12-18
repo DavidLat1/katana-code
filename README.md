@@ -11,7 +11,7 @@ Written in Rust. No Electron, no browser, no bloat.
 ![egui](https://img.shields.io/badge/UI-egui%200.38-262624)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)
 ![Renderer](https://img.shields.io/badge/Renderer-DX12%20%2F%20wgpu-5E5CE6)
-![Tests](https://img.shields.io/badge/Tests-31%20passing-7FC88A)
+![Tests](https://img.shields.io/badge/Tests-36%20passing-7FC88A)
 
 </div>
 
@@ -27,11 +27,16 @@ The interface follows the warm, calm look of Claude, yet runs completely nativel
 
 | | |
 |---|---|
+| 💬 **Chat and Code** | Switch at the top of the sidebar: *Code* works in a project folder with its own session list, *Chat* is a plain conversation without file access. |
+| ⌨️ **Every Claude Code command** | 27 slash commands with their own dialogs (`/usage`, `/context`, `/model`, `/permissions`, `/doctor`, `/memory`, `/resume`, `/review`, …). Type `/`, keep typing, complete with `Tab`. |
+| 📎 **@ file mentions** | Type `@` for a fuzzy file picker, or drop files onto the window. |
+| 🔢 **Tokens instead of dollars** | Every session shows its token usage; `/usage` and `/context` break it down with a context gauge. |
+| 🌍 **German and English** | The whole UI switches language in Settings. |
 | 🪟 **macOS-style title bar** | Custom window bar with red/yellow/green traffic lights instead of the Windows default. Drag to move, double-click to maximize. |
 | 💬 **Two backends** | **CLI mode** uses your Claude subscription through the `claude` CLI. **API mode** talks to the Anthropic API directly and ships its own tools. |
 | 🛠️ **Agent with tools** | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch` and `TodoWrite`, confined to your project folder. |
 | 🔐 **Permissions** | Every risky tool call can be approved or denied. The permission mode is selectable per session. |
-| 🌿 **Built-in Git client** | Status, colored diffs, stage/unstage/discard, commit, push, pull, fetch, branches, stash and history. |
+| 🌿 **Built-in Git client** | Status, colored diffs, stage/unstage/discard, commit, push, pull, fetch, branches, stash, history and pull requests. |
 | 🤖 **AI commit messages** | One click and Claude writes the commit message from your diff. |
 | 🚀 **Create a GitHub repo** | `/create_repo` turns the project folder into a GitHub repo and pushes it (via `gh`). Private by default. |
 | 💾 **Everything is remembered** | Sessions, window size and position, maximized state, sidebar width, theme, font size, model and backend. |
@@ -49,6 +54,10 @@ The interface follows the warm, calm look of Claude, yet runs completely nativel
 | `Ctrl` + `B` | Toggle sidebar |
 | `Ctrl` + `,` | Settings |
 | `Ctrl` + `Shift` + `G` | Git view |
+| `Ctrl` + `K` | Search sessions |
+| `Ctrl` + `+` / `-` / `0` | Font size |
+| `Esc` | Stop Claude |
+| `Tab` | Complete a `/` command or `@` file |
 | `Enter` / `Shift` + `Enter` | Send / new line |
 
 ### Slash commands
@@ -57,10 +66,17 @@ Type `/` in the input box to open the command palette (with fuzzy search).
 
 | Command | Effect |
 |---|---|
-| `/git` | Switch to the Git view |
-| `/create_repo` | Create a GitHub repo from the current project |
-| `/clear` | Clear the current chat |
-| `/model <name>` | Switch model (`opus`, `sonnet`, `haiku` or a full model ID) |
+| `/help` | All commands at a glance |
+| `/usage`, `/cost` | Token usage of the session and in total |
+| `/context` | Context window gauge |
+| `/model`, `/permissions`, `/plan` | Pick model and permission mode |
+| `/status`, `/doctor` | Connection status and a health check of claude, git and gh |
+| `/init`, `/memory` | Create and edit `CLAUDE.md` |
+| `/review`, `/security-review` | Code review and security review of the working tree |
+| `/resume`, `/rename`, `/export`, `/new`, `/clear`, `/compact` | Session management (export as Markdown) |
+| `/mcp`, `/agents` | Configured MCP servers and subagents |
+| `/git`, `/create_repo` | Git view, create a GitHub repo |
+| `/config`, `/theme`, `/language`, `/exit` | Settings |
 
 In CLI mode, all commands of your installed `claude` CLI are available as well.
 
@@ -94,7 +110,7 @@ The first release build takes a few minutes; after that it is fast.
 cargo test
 ```
 
-The 31 tests cover the SSE parser, the CLI stream parser, tool permissions and path boundaries, Git operations (including push/pull against a local remote), and saving/loading sessions.
+The 36 tests cover the SSE parser, the CLI stream parser, tool permissions and path boundaries, Git operations (including push/pull against a local remote), and saving/loading sessions.
 
 ## 🏗️ Architecture
 
@@ -150,7 +166,8 @@ Found a vulnerability? Please report it as an [issue](https://github.com/DavidLa
 
 ## 🗺️ Roadmap
 
-- [ ] Pull requests in the Git view (the functions exist, the UI is still missing)
+- [x] Pull requests in the Git view
+- [x] Slash commands with their own dialogs, @ file mentions, German/English UI
 - [ ] File tree and diff view directly in the chat
 - [ ] Configurable keyboard shortcuts
 - [ ] macOS and Linux support
