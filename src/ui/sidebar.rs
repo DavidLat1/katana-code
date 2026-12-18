@@ -1,21 +1,37 @@
-﻿//! Linke Seitenleiste: Neue Session, Suche, Sessions nach Projekt gruppiert, Ansichts-Umschalter.
-use super::theme::{self, pal_ui};
-use egui::{Align, Layout, RichText, Sense, Stroke, Vec2};
-use std::collections::{BTreeMap, HashSet};
+﻿//! Sidebar: window lights, Chat/Code switch, new session, project picker, session search dropdown,
+//! session list for the current project, and an always-visible footer (Git, Settings, usage).
+use super::i18n::{self, t};
+use super::theme::{pal_ui, Palette};
+use super::titlebar;
+use super::icons::{self, Icon};
+use egui::{pos2, vec2, Align2, Color32, FontId, Key, Modifiers, Rect, RichText, Sense, Stroke};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum View { #[default] Chat, Git, Settings }
 
-/// Schlanke Darstellung einer Session fuer die Liste.
+/// Lightweight session row data.
 #[derive(Clone, Debug)]
 pub struct SessionItem {
     pub id: String,
     pub title: String,
-    /// Projektname (z.B. Ordnername von cwd) - Gruppierung.
-    pub project: String,
+    pub cwd: PathBuf,
     pub updated_unix: u64,
     pub running: bool,
-    pub cost_usd: f64,
+    pub tokens: u64,
+    pub chat_only: bool,
+}
+
+impl SessionItem {
+    pub fn project(&self) -> String { project_name(&self.cwd) }
+}
+
+pub fn project_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+pub fn display_title(raw: &str) -> &str {
+    if raw == crate::store::sessions::DEFAULT_TITLE || raw.trim().is_empty() { t("Neue Session", "New session") } else { raw }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,123 +41,242 @@ pub enum SidebarAction {
     Rename(String, String),
     Delete(String),
     SwitchView(View),
+    SetCodeMode(bool),
+    PickProject,
+    OpenProject(PathBuf),
+    ToggleSidebar,
 }
 
 #[derive(Default)]
 pub struct SidebarState {
     pub search: String,
     pub view: View,
-    pub collapsed: HashSet<String>,
+    pub focus_search: bool,
+    search_sel: usize,
+    popup_hovered: bool,
     renaming: Option<(String, String)>,
     confirm_delete: Option<String>,
 }
 
-pub fn time_ago(unix: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(unix);
-    let d = now.saturating_sub(unix);
-    match d {
-        0..=59 => "jetzt".into(),
-        60..=3599 => format!("vor {} Min", d / 60),
-        3600..=86399 => format!("vor {} Std", d / 3600),
-        _ => format!("vor {} T", d / 86400),
-    }
+pub struct SidebarInput<'a> {
+    pub sessions: &'a [SessionItem],
+    pub active: Option<&'a str>,
+    pub code_mode: bool,
+    pub project: Option<&'a Path>,
+    pub recent: &'a [PathBuf],
+    pub maximized: bool,
+    pub total_tokens: u64,
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, sessions: &[SessionItem], active: Option<&str>) -> Vec<SidebarAction> {
+/// Clickable full-width row with an icon painter and a label.
+fn nav_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, accent_icon: bool) -> egui::Response {
+    let p = pal_ui(ui);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected { p.card_hover } else if resp.hovered() { p.card } else { Color32::TRANSPARENT };
+        ui.painter().rect_filled(rect, 8, fill);
+        let ic = pos2(rect.min.x + 18.0, rect.center().y);
+        if accent_icon {
+            ui.painter().circle_filled(ic, 10.0, p.accent);
+            icons::paint(ui.painter(), icon, ic, 13.0, p.accent_text);
+        } else {
+            icons::paint(ui.painter(), icon, ic, 15.0, if selected || resp.hovered() { p.text } else { p.dim });
+        }
+        ui.painter().text(pos2(rect.min.x + 38.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.5), p.text);
+    }
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+fn segmented(ui: &mut egui::Ui, code_mode: bool) -> Option<bool> {
+    let p = pal_ui(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    ui.painter().rect_filled(rect, 9, p.card);
+    let half = rect.width() / 2.0;
+    let mut out = None;
+    for (i, (label, is_code)) in [(t("Chat", "Chat"), false), ("Code", true)].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(rect.min.x + i as f32 * half, rect.min.y), vec2(half, rect.height())).shrink(3.0);
+        let resp = ui.interact(r, ui.id().with(("seg", i)), Sense::click());
+        let sel = code_mode == is_code;
+        if sel {
+            ui.painter().rect_filled(r, 7, if ui.visuals().dark_mode { p.bg } else { Color32::WHITE });
+            ui.painter().rect_stroke(r, 7, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 7, p.card_hover);
+        }
+        let col = if sel { p.text } else { p.dim };
+        let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), col);
+        let total = 16.0 + 7.0 + g.size().x;
+        let x0 = r.center().x - total / 2.0;
+        icons::paint(ui.painter(), if is_code { Icon::Code } else { Icon::Chat }, pos2(x0 + 8.0, r.center().y), 14.0, col);
+        ui.painter().galley(pos2(x0 + 23.0, r.center().y - g.size().y / 2.0), g, col);
+        if resp.clicked() && !sel { out = Some(is_code); }
+    }
+    out
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec<SidebarAction> {
     let p = pal_ui(ui);
     let mut actions = Vec::new();
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    // ---- Footer (always visible) ----
+    egui::Panel::bottom("sb_footer").frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 8 })).resizable(false).show(ui, |ui| {
+        let top = ui.max_rect().min.y;
+        ui.painter().hline(ui.max_rect().x_range(), top - 1.0, Stroke::new(1.0, p.border));
+        if inp.code_mode && nav_row(ui, Icon::Branch, "Git", st.view == View::Git, false).clicked() {
+            st.view = View::Git;
+            actions.push(SidebarAction::SwitchView(View::Git));
+        }
+        let r = nav_row(ui, Icon::Gear, t("Einstellungen", "Settings"), st.view == View::Settings, false);
+        // usage badge on the right of the settings row
+        let usage = format!("{} {}", i18n::tokens(inp.total_tokens), t("Tokens", "tokens"));
+        ui.painter().text(pos2(r.rect.max.x - 10.0, r.rect.center().y), Align2::RIGHT_CENTER, usage, FontId::proportional(11.5), p.dim);
+        if r.on_hover_text(t("Einstellungen (Strg+,) – Tokens gesamt über alle Sessions", "Settings (Ctrl+,) – total tokens across all sessions")).clicked() {
+            st.view = View::Settings;
+            actions.push(SidebarAction::SwitchView(View::Settings));
+        }
+    });
+
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+        // ---- Window row: lights + collapse ----
+        let row = Rect::from_min_size(ui.max_rect().min - vec2(0.0, 2.0), vec2(ui.available_width(), titlebar::HEIGHT - 8.0));
+        titlebar::drag_region(ui, row, inp.maximized);
+        titlebar::traffic_lights(ui, row.min.x + 6.0, row.center().y, inp.maximized);
+        if titlebar::sidebar_button(ui, pos2(row.max.x - 14.0, row.center().y)) { actions.push(SidebarAction::ToggleSidebar); }
+        ui.allocate_exact_size(vec2(row.width(), row.height()), Sense::hover());
         ui.add_space(4.0);
-        ui.label(RichText::new("Katana").font(egui::FontId::new(22.0, theme::serif())).color(p.accent));
-        ui.label(RichText::new("Code").font(egui::FontId::new(22.0, theme::serif())));
-    });
-    ui.add_space(8.0);
 
-    if ui
-        .add_sized(
-            [ui.available_width(), 34.0],
-            egui::Button::new(RichText::new("+  Neue Session").color(p.accent_text).strong())
-                .fill(p.accent)
-                .stroke(Stroke::NONE)
-                .corner_radius(10),
-        )
-        .clicked()
-    {
-        actions.push(SidebarAction::NewSession);
-    }
-    ui.add_space(6.0);
-    ui.add(
-        egui::TextEdit::singleline(&mut st.search)
-            .hint_text("Sessions durchsuchen")
-            .desired_width(f32::INFINITY)
-            .margin(egui::vec2(10.0, 7.0)),
-    );
-    ui.add_space(6.0);
+        // ---- Chat / Code ----
+        if let Some(m) = segmented(ui, inp.code_mode) { actions.push(SidebarAction::SetCodeMode(m)); }
+        ui.add_space(8.0);
 
-    // Liste (nimmt den Platz zwischen Suche und Umschalter).
-    let footer_h = 44.0;
-    let list_h = (ui.available_height() - footer_h).max(60.0);
-    let q = st.search.to_lowercase();
-    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-        let mut groups: BTreeMap<&str, Vec<&SessionItem>> = BTreeMap::new();
-        for s in sessions {
-            if !q.is_empty() && !s.title.to_lowercase().contains(&q) && !s.project.to_lowercase().contains(&q) { continue; }
-            groups.entry(s.project.as_str()).or_default().push(s);
-        }
-        if groups.is_empty() {
-            ui.add_space(12.0);
-            ui.label(RichText::new("Keine Sessions").color(p.dim));
-        }
-        for (proj, mut items) in groups {
-            items.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
-            let closed = st.collapsed.contains(proj) && q.is_empty();
-            let head = ui.horizontal(|ui| {
-                let arrow = if closed { "▸" } else { "▾" };
-                let r = ui.add(egui::Label::new(RichText::new(format!("{arrow} {}", proj)).small().strong().color(p.dim)).sense(Sense::click()));
-                r
+        // ---- New ----
+        let new_label = if inp.code_mode { t("Neue Session", "New session") } else { t("Neuer Chat", "New chat") };
+        if nav_row(ui, Icon::Plus, new_label, false, true).on_hover_text(t("Strg+N", "Ctrl+N")).clicked() { actions.push(SidebarAction::NewSession); }
+
+        // ---- Project picker (Code mode) ----
+        if inp.code_mode {
+            let name = inp.project.map(project_name).unwrap_or_else(|| t("Projekt wählen", "Choose project").into());
+            let r = nav_row(ui, Icon::Folder, &name, false, false);
+            icons::paint(ui.painter(), Icon::ChevronDown, pos2(r.rect.max.x - 16.0, r.rect.center().y), 12.0, p.dim);
+            if let Some(pp) = inp.project { r.clone().on_hover_text(pp.display().to_string()); }
+            egui::Popup::menu(&r).width(r.rect.width()).show(|ui| {
+                ui.set_min_width(r.rect.width() - 12.0);
+                if ui.button(t("Ordner öffnen …   Strg+O", "Open folder …   Ctrl+O")).clicked() { actions.push(SidebarAction::PickProject); ui.close(); }
+                if !inp.recent.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new(t("Zuletzt verwendet", "Recent")).small().color(p.dim));
+                    for d in inp.recent.iter().take(12) {
+                        let cur = inp.project == Some(d.as_path());
+                        let label = if cur { format!("✓  {}", project_name(d)) } else { format!("     {}", project_name(d)) };
+                        if ui.button(label).on_hover_text(d.display().to_string()).clicked() { actions.push(SidebarAction::OpenProject(d.clone())); ui.close(); }
+                    }
+                }
             });
-            if head.inner.clicked() {
-                if closed { st.collapsed.remove(proj); } else { st.collapsed.insert(proj.to_owned()); }
-            }
-            if closed { continue; }
-            for s in items {
-                session_row(ui, st, s, active == Some(s.id.as_str()), &mut actions);
-            }
-            ui.add_space(6.0);
         }
-    });
+        ui.add_space(6.0);
 
-    // Umschalter unten.
-    ui.add_space(4.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        for (v, label) in [(View::Chat, "Chat"), (View::Git, "Git"), (View::Settings, "Einstellungen")] {
-            let sel = st.view == v;
-            let txt = if sel { RichText::new(label).strong().color(p.accent_text) } else { RichText::new(label).color(p.dim) };
-            let b = egui::Button::new(txt)
-                .fill(if sel { p.accent } else { egui::Color32::TRANSPARENT })
-                .stroke(Stroke::NONE)
-                .corner_radius(8);
-            if ui.add(b).clicked() && !sel {
-                st.view = v;
-                actions.push(SidebarAction::SwitchView(v));
+        // ---- Search with dropdown ----
+        search_box(ui, st, inp, &mut actions);
+        ui.add_space(10.0);
+
+        // ---- Session list for current mode / project ----
+        let mut list: Vec<&SessionItem> = inp.sessions.iter().filter(|s| {
+            if inp.code_mode { !s.chat_only && inp.project.map_or(true, |pp| same_path(&s.cwd, pp)) } else { s.chat_only }
+        }).collect();
+        list.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+        ui.label(RichText::new(t("Zuletzt", "Recents")).small().strong().color(p.dim));
+        ui.add_space(2.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if list.is_empty() {
+                ui.add_space(6.0);
+                let hint = if inp.code_mode { t("Noch keine Sessions in diesem Projekt.", "No sessions in this project yet.") } else { t("Noch keine Chats.", "No chats yet.") };
+                ui.label(RichText::new(hint).color(p.dim).size(12.5));
             }
-        }
+            for s in list {
+                session_row(ui, st, s, inp.active == Some(s.id.as_str()), &mut actions);
+            }
+        });
     });
     actions
 }
 
-fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, selected: bool, actions: &mut Vec<SidebarAction>) {
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+}
+
+fn search_box(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, actions: &mut Vec<SidebarAction>) {
     let p = pal_ui(ui);
-    // Umbenennen-Modus
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut st.search)
+            .hint_text(t("Sessions suchen …   Strg+K", "Search sessions …   Ctrl+K"))
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin { left: 32, right: 10, top: 7, bottom: 7 }),
+    );
+    icons::paint(ui.painter(), Icon::Search, pos2(resp.rect.min.x + 17.0, resp.rect.center().y), 14.0, p.dim);
+    if st.focus_search { resp.request_focus(); st.focus_search = false; }
+    let q = st.search.to_lowercase();
+    let mut hits: Vec<&SessionItem> = inp.sessions.iter()
+        .filter(|s| q.is_empty() || display_title(&s.title).to_lowercase().contains(&q) || s.project().to_lowercase().contains(&q))
+        .collect();
+    hits.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+    hits.truncate(12);
+    let open = (resp.has_focus() || st.popup_hovered) && !hits.is_empty();
+    if !open { st.popup_hovered = false; st.search_sel = 0; return; }
+    st.search_sel = st.search_sel.min(hits.len() - 1);
+    if resp.has_focus() {
+        let (down, up, enter, esc) = ui.input_mut(|i| (
+            i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+        if down { st.search_sel = (st.search_sel + 1) % hits.len(); }
+        if up { st.search_sel = (st.search_sel + hits.len() - 1) % hits.len(); }
+        if esc { st.search.clear(); resp.surrender_focus(); return; }
+        if enter || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+            actions.push(SidebarAction::Select(hits[st.search_sel].id.clone()));
+            st.search.clear();
+            resp.surrender_focus();
+            return;
+        }
+    }
+    let mut chosen = None;
+    let popup = egui::Popup::from_response(&resp)
+        .open(true)
+        .width(resp.rect.width().max(260.0))
+        .gap(4.0)
+        .show(|ui| {
+            ui.set_min_width(resp.rect.width().max(260.0) - 12.0);
+            ui.label(RichText::new(if q.is_empty() { t("Zuletzt aktiv", "Recently active") } else { t("Treffer", "Results") }).small().color(p.dim));
+            for (i, s) in hits.iter().enumerate() {
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                let sel = i == st.search_sel;
+                if sel || r.hovered() { ui.painter().rect_filled(rect, 7, p.card_hover); }
+                if r.hovered() { st.search_sel = i; }
+                let title = clip(display_title(&s.title), 38);
+                ui.painter().text(pos2(rect.min.x + 10.0, rect.min.y + 12.0), Align2::LEFT_CENTER, title, FontId::proportional(13.0), p.text);
+                let kind = if s.chat_only { t("Chat", "Chat").to_string() } else { s.project() };
+                ui.painter().text(pos2(rect.min.x + 10.0, rect.min.y + 29.0), Align2::LEFT_CENTER, format!("{kind}  ·  {}", i18n::time_ago(s.updated_unix)), FontId::proportional(11.0), p.dim);
+                if r.clicked() { chosen = Some(s.id.clone()); }
+            }
+        });
+    st.popup_hovered = popup.map_or(false, |r| r.response.contains_pointer());
+    if let Some(id) = chosen {
+        actions.push(SidebarAction::Select(id));
+        st.search.clear();
+        st.popup_hovered = false;
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() > n { s.chars().take(n - 1).collect::<String>() + "…" } else { s.to_string() }
+}
+
+fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, selected: bool, actions: &mut Vec<SidebarAction>) {
+    let p: &Palette = pal_ui(ui);
     if let Some((id, buf)) = st.renaming.as_mut() {
         if *id == s.id {
             let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
             r.request_focus();
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
             if enter {
                 actions.push(SidebarAction::Rename(id.clone(), buf.trim().to_owned()));
                 st.renaming = None;
@@ -151,53 +286,46 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
             return;
         }
     }
-    let h = 46.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
+    let h = 44.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if selected { p.card_hover } else if resp.hovered() { p.card } else { egui::Color32::TRANSPARENT };
-        ui.painter().rect_filled(rect, 9, fill);
-        if selected {
-            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 10.0), egui::vec2(3.0, h - 20.0)), 2, p.accent);
-        }
-        let tx = rect.min.x + 12.0;
-        let max_w = rect.width() - 24.0 - if s.running { 14.0 } else { 0.0 };
-        let title = ui.painter().layout(s.title.clone(), egui::FontId::proportional(13.5), p.text, max_w);
-        // einzeilig abschneiden
-        let title = if title.rows.len() > 1 {
-            let mut t: String = s.title.chars().take(((max_w / 7.0) as usize).max(4)).collect();
-            t.push('…');
-            ui.painter().layout_no_wrap(t, egui::FontId::proportional(13.5), p.text)
-        } else { title };
-        ui.painter().galley(egui::pos2(tx, rect.min.y + 7.0), title, p.text);
-        let meta = if s.cost_usd > 0.0 { format!("{}  ·  ${:.2}", time_ago(s.updated_unix), s.cost_usd) } else { time_ago(s.updated_unix) };
-        ui.painter().text(egui::pos2(tx, rect.min.y + 27.0), egui::Align2::LEFT_TOP, meta, egui::FontId::proportional(11.0), p.dim);
+        let fill = if selected { p.card_hover } else if resp.hovered() { p.card } else { Color32::TRANSPARENT };
+        ui.painter().rect_filled(rect, 8, fill);
+        let tx = rect.min.x + 10.0;
+        let max_chars = ((rect.width() - 34.0) / 7.0).max(6.0) as usize;
+        let title = clip(display_title(&s.title), max_chars);
+        ui.painter().text(pos2(tx, rect.min.y + 14.0), Align2::LEFT_CENTER, title, FontId::proportional(13.5), p.text);
+        let meta = if s.tokens > 0 { format!("{}  ·  {} {}", i18n::time_ago(s.updated_unix), i18n::tokens(s.tokens), t("Tokens", "tokens")) } else { i18n::time_ago(s.updated_unix) };
+        ui.painter().text(pos2(tx, rect.min.y + 31.0), Align2::LEFT_CENTER, meta, FontId::proportional(11.0), p.dim);
         if s.running {
-            let t = ui.input(|i| i.time);
-            let a = (0.55 + 0.45 * (t * 4.0).sin()) as f32;
-            ui.painter().circle_filled(egui::pos2(rect.max.x - 14.0, rect.min.y + 15.0), 4.0, p.accent.gamma_multiply(a));
+            let tt = ui.input(|i| i.time);
+            let a = (0.55 + 0.45 * (tt * 4.0).sin()) as f32;
+            ui.painter().circle_filled(pos2(rect.max.x - 14.0, rect.center().y), 4.0, p.accent.gamma_multiply(a));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        } else if resp.hovered() {
+            ui.painter().text(pos2(rect.max.x - 14.0, rect.center().y), Align2::CENTER_CENTER, "⋯", FontId::proportional(15.0), p.dim);
         }
     }
     if resp.clicked() { actions.push(SidebarAction::Select(s.id.clone())); }
     let id = s.id.clone();
     let title = s.title.clone();
     resp.context_menu(|ui| {
-        if ui.button("Umbenennen").clicked() {
+        if ui.button(t("Umbenennen", "Rename")).clicked() {
             st.renaming = Some((id.clone(), title.clone()));
             ui.close();
         }
         if st.confirm_delete.as_deref() == Some(id.as_str()) {
-            if ui.button(RichText::new("Wirklich löschen?").color(p.red)).clicked() {
+            if ui.button(RichText::new(t("Wirklich löschen?", "Really delete?")).color(p.red)).clicked() {
                 actions.push(SidebarAction::Delete(id.clone()));
                 st.confirm_delete = None;
                 ui.close();
             }
-        } else if ui.button("Löschen").clicked() {
+        } else if ui.button(t("Löschen", "Delete")).clicked() {
             st.confirm_delete = Some(id.clone());
         }
     });
-    let _ = Align::Min;
-    let _ = Layout::default();
 }
 
 // change 001 - sidebar.rs: Sessionliste, Suche, Gruppierung, Kontextmenue, Ansichtsumschalter
+// change 002 - Neu: Ampel-Punkte oben links, Chat/Code-Umschalter, Projektwahl, Such-Dropdown mit Tastatur, Footer immer sichtbar, Tokens statt Dollar
+// change 003 - Vektor-Icons fuer Navigation, Umschalter, Suche und Projektwahl

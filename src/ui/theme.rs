@@ -95,11 +95,16 @@ fn load_fonts(ctx: &egui::Context) {
     let mono = add("consolas", "consola.ttf");
     let emoji = add("segoeemoji", "seguiemj.ttf");
     let bold_ok = add("segoebold", "segoeuib.ttf");
+    let sym = add("segoesym", "seguisym.ttf");
     if sans {
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
     }
     if mono {
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "consolas".into());
+    }
+    if sym {
+        fonts.families.entry(FontFamily::Proportional).or_default().push("segoesym".into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push("segoesym".into());
     }
     if emoji {
         fonts.families.entry(FontFamily::Proportional).or_default().push("segoeemoji".into());
@@ -119,7 +124,7 @@ fn load_fonts(ctx: &egui::Context) {
 
 /// Wendet Theme an. Billig: macht nur Arbeit, wenn sich (dark, font_size) geaendert haben.
 pub fn apply(ctx: &egui::Context, dark: bool, font_size: f32) {
-    let key = egui::Id::new("kt_theme_applied");
+    let key = egui::Id::unique("kt_theme_applied");
     let sig = (dark, (font_size * 10.0) as i32);
     let prev: Option<(bool, i32)> = ctx.data(|d| d.get_temp(key));
     if prev == Some(sig) { return; }
@@ -139,9 +144,14 @@ pub fn apply(ctx: &egui::Context, dark: bool, font_size: f32) {
     style.spacing.window_margin = Margin::same(14);
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
+    style.spacing.menu_margin = Margin::same(6);
+    style.spacing.combo_height = 320.0;
 
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = p.bg;
+    // Sharper text: no sub-pixel binning (it blurs glyphs), keep hinting on.
+    v.text_options.subpixel_binning = false;
+    v.text_options.font_hinting = true;
     v.window_fill = p.card;
     v.extreme_bg_color = p.input_bg;
     v.faint_bg_color = p.card;
@@ -198,3 +208,4 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
 }
 
 // change 001 - theme.rs: Paletten, Fonts, apply, Button-Helper
+// change 002 - Schaerfere Schrift: kein Subpixel-Binning, Segoe UI Symbol als Fallback fuer Icons

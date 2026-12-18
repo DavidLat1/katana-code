@@ -7,7 +7,7 @@ mod ui;
 
 use crate::core::*;
 use crate::git::{ops, repo};
-use crate::store::{sessions::Store, settings::{self, Settings}};
+use crate::store::{sessions::{IndexEntry, Store}, settings::{self, Settings}};
 use crate::ui::{chat, git_panel, input, settings_view, sidebar, theme, titlebar};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -69,6 +69,8 @@ enum GitMsg {
     Message(String),
 }
 
+const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
+
 struct App {
     rt: tokio::runtime::Runtime,
     settings: Settings,
@@ -85,10 +87,14 @@ struct App {
     ctx: egui::Context,
     last_save: std::time::Instant,
     settings_dirty: bool,
+    /// Cached session index (meta files); refreshed only when something was saved/renamed/deleted.
+    index: Vec<IndexEntry>,
+    index_dirty: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+        crate::ui::i18n::set_english(settings.language == settings::Language::En);
         theme::apply(&cc.egui_ctx, settings.theme == settings::Theme::Dark, settings.font_size);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
         let (git_tx, git_rx) = channel();
@@ -97,10 +103,11 @@ impl App {
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
+            index: vec![], index_dirty: true,
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
-        app.new_session();
+        app.switch_context();
         app
     }
 
@@ -109,30 +116,71 @@ impl App {
             .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
     }
 
+    fn project(&self) -> Option<PathBuf> { self.settings.recent_projects.first().cloned() }
+
+    fn chat_dir() -> PathBuf {
+        let d = settings::base_dir().join("chat");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    fn refresh_index(&mut self) {
+        if self.index_dirty { self.index = self.store.list_index(); self.index_dirty = false; }
+    }
+
+    /// Does a session belong to the current sidebar context (Chat, or Code + current project)?
+    fn matches_ctx(&self, cwd: &std::path::Path, chat_only: bool) -> bool {
+        if self.settings.code_mode { !chat_only && self.project().map_or(true, |p| sidebar::same_path(cwd, &p)) } else { chat_only }
+    }
+
+    /// After a mode/project change: show the newest session of that context, or start a fresh one.
+    fn switch_context(&mut self) {
+        self.side.view = sidebar::View::Chat;
+        if let Some(l) = self.active.and_then(|i| self.live.get(i)) {
+            if self.matches_ctx(&l.rec.cfg.cwd, l.rec.cfg.chat_only) { return; }
+        }
+        let live_best = self.live.iter().enumerate()
+            .filter(|(_, l)| self.matches_ctx(&l.rec.cfg.cwd, l.rec.cfg.chat_only))
+            .max_by_key(|(_, l)| l.rec.updated_unix).map(|(i, _)| i);
+        if let Some(i) = live_best { self.active = Some(i); return; }
+        self.refresh_index();
+        let saved = self.index.iter().find(|e| self.matches_ctx(&e.cwd, e.chat_only)).map(|e| e.id.clone());
+        match saved { Some(id) => self.open_saved(&id), None => self.new_session() }
+        if self.active.is_none() { self.new_session(); }
+    }
+
     fn new_session(&mut self) {
-        let cwd = self.settings.recent_projects.first().cloned().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let chat = !self.settings.code_mode;
+        let cwd = if chat { Self::chat_dir() } else { self.project().or_else(|| std::env::current_dir().ok()).unwrap_or_default() };
+        self.side.view = sidebar::View::Chat;
+        self.git.status = None;
+        // Reuse an idle empty session of the same context instead of piling up blank ones.
+        if let Some(i) = self.live.iter().position(|l| l.rec.blocks.is_empty() && l.handle.is_none() && l.rec.cfg.chat_only == chat && sidebar::same_path(&l.rec.cfg.cwd, &cwd)) {
+            self.active = Some(i);
+            return;
+        }
         let cfg = SessionConfig {
             backend: self.settings.default_backend.clone(), model: self.settings.default_model.clone(), cwd,
-            permission_mode: self.settings.default_permission_mode.clone(), system_prompt_append: None, resume_id: None,
+            permission_mode: if chat { PermissionMode::Plan } else { self.settings.default_permission_mode.clone() },
+            system_prompt_append: if chat { Some(CHAT_PROMPT.into()) } else { None }, resume_id: None, chat_only: chat,
         };
         let (tx, rx) = channel();
         self.live.push(Live { rec: crate::store::sessions::new_record(cfg), rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false });
         self.active = Some(self.live.len() - 1);
-        self.git.status = None;
     }
 
-    /// Projektordner wählen: leere Session übernimmt ihn, sonst startet eine neue Session im Ordner.
+    /// Choose a project folder: switches to Code mode and shows that project's sessions.
     fn set_project(&mut self, dir: PathBuf) {
         self.settings.add_recent_project(&dir);
+        self.settings.code_mode = true;
         self.settings_dirty = true;
-        let reuse = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.rec.blocks.is_empty() && l.handle.is_none() && !l.running);
-        if reuse { let i = self.active.unwrap(); self.live[i].rec.cfg.cwd = dir; } else { self.new_session(); }
-        self.side.view = sidebar::View::Chat;
         self.git.status = None; self.git.diff.clear();
+        self.switch_context();
     }
 
     fn pick_project(&mut self) {
-        if let Some(d) = rfd::FileDialog::new().set_title("Projektordner wählen").set_directory(self.cwd()).pick_folder() { self.set_project(d); }
+        let title = crate::ui::i18n::t("Projektordner wählen", "Choose project folder");
+        if let Some(d) = rfd::FileDialog::new().set_title(title).set_directory(self.cwd()).pick_folder() { self.set_project(d); }
     }
 
     /// Fenstergröße/-position/Maximiert-Status merken (wird beim nächsten Start wiederhergestellt).
@@ -225,7 +273,10 @@ impl App {
                         }
                     }
                     UiEvent::PermissionRequest { id, tool, input } => l.perm = Some(chat::PermissionView { id, tool, input }),
-                    UiEvent::TurnDone { cost_usd, .. } => { l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); }
+                    UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, .. } => {
+                        l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0);
+                        l.rec.tokens_in += input_tokens; l.rec.tokens_out += output_tokens; l.rec.turns += 1; l.rec.last_context = input_tokens;
+                    }
                     UiEvent::Error(e) => { l.rec.blocks.push(Block::Error(e)); l.running = false; }
                     UiEvent::Closed => { l.running = false; l.handle = None; }
                 }
@@ -240,7 +291,7 @@ impl App {
         for l in &mut self.live {
             if l.dirty && !l.rec.blocks.is_empty() && !l.running {
                 l.rec.updated_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                if self.store.save(&l.rec).is_ok() { l.dirty = false; }
+                if self.store.save(&l.rec).is_ok() { l.dirty = false; self.index_dirty = true; }
             }
         }
     }
@@ -336,79 +387,125 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        use crate::ui::i18n::t;
         self.poll_backend();
         self.poll_git();
         self.track_window(ui.ctx());
         self.autosave();
-        let (k_new, k_set, k_side, k_open, k_git) = ui.input_mut(|i| (
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::N), i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma),
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::B), i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
-            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G)));
+        self.refresh_index();
+        let any_running = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.running);
+        let k = ui.input_mut(|i| {
+            let c = egui::Modifiers::COMMAND;
+            [
+                i.consume_key(c, egui::Key::N), i.consume_key(c, egui::Key::Comma), i.consume_key(c, egui::Key::B),
+                i.consume_key(c, egui::Key::O), i.consume_key(c | egui::Modifiers::SHIFT, egui::Key::G), i.consume_key(c, egui::Key::K),
+                i.consume_key(c, egui::Key::Plus) || i.consume_key(c, egui::Key::Equals), i.consume_key(c, egui::Key::Minus),
+                i.consume_key(c, egui::Key::Num0), any_running && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            ]
+        });
+        let [k_new, k_set, k_side, k_open, k_git, k_search, k_zin, k_zout, k_z0, k_esc] = k;
+        let maxi = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let p = theme::pal_ui(ui);
 
-        // Sidebar-Daten (nur Metadaten, günstig)
-        let mut items: Vec<sidebar::SessionItem> = self.store.list_index().into_iter()
+        // Session items: cached index + live (unsaved) sessions
+        let mut items: Vec<sidebar::SessionItem> = self.index.iter()
             .filter(|e| !self.live.iter().any(|l| l.rec.id == e.id))
-            .map(|e| sidebar::SessionItem { id: e.id, title: e.title, project: e.cwd.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), updated_unix: e.updated_unix, running: false, cost_usd: e.cost_usd })
+            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only })
             .collect();
         for l in &self.live {
             if l.rec.blocks.is_empty() && !l.running { continue; }
-            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), project: l.rec.cfg.cwd.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), updated_unix: l.rec.updated_unix, running: l.running, cost_usd: l.rec.total_cost_usd });
+            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), cwd: l.rec.cfg.cwd.clone(), updated_unix: l.rec.updated_unix, running: l.running, tokens: l.rec.tokens_in + l.rec.tokens_out, chat_only: l.rec.cfg.chat_only });
         }
-        let active_id = self.active.map(|i| self.live[i].rec.id.clone());
+        let total_tokens: u64 = items.iter().map(|i| i.tokens).sum();
+        let active_id = self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.id.clone());
+        let project = self.project();
+        if k_search { self.settings.sidebar_open = true; self.side.focus_search = true; }
 
-        let p = theme::pal_ui(ui);
-        // Titelleiste (macOS-Stil)
-        let (t_title, t_proj) = self.active.and_then(|i| self.live.get(i))
-            .map(|l| (l.rec.title.clone(), l.rec.cfg.cwd.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())).unwrap_or_default();
-        let maxi = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-        let recent = self.settings.recent_projects.clone();
-        let mut title_actions = vec![];
-        egui::Panel::top("titlebar").exact_size(titlebar::HEIGHT).resizable(false)
-            .frame(egui::Frame::new().fill(p.sidebar))
-            .show(ui, |ui| { title_actions = titlebar::show(ui, &t_title, &t_proj, &recent, maxi); });
+        // ---- Sidebar (full height, holds the window lights) ----
+        let mut side_actions = vec![];
+        if self.settings.sidebar_open {
+            let inp = sidebar::SidebarInput {
+                sessions: &items, active: active_id.as_deref(), code_mode: self.settings.code_mode,
+                project: if self.settings.code_mode { project.as_deref() } else { None },
+                recent: &self.settings.recent_projects, maximized: maxi, total_tokens,
+            };
+            let r = egui::Panel::left("sidebar").default_size(self.settings.sidebar_width).size_range(230.0..=440.0).resizable(true)
+                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(egui::Margin { left: 10, right: 10, top: 4, bottom: 0 }))
+                .show(ui, |ui| { side_actions = sidebar::show(ui, &mut self.side, &inp); });
+            let w = r.response.rect.width();
+            if (w - self.settings.sidebar_width).abs() > 1.0 { self.settings.sidebar_width = w; self.settings_dirty = true; }
+        }
+
+        // ---- Top bar ----
+        let (title, subtitle) = match self.side.view {
+            sidebar::View::Chat => self.active.and_then(|i| self.live.get(i)).map(|l| (
+                sidebar::display_title(&l.rec.title).to_string(),
+                if l.rec.cfg.chat_only { "Chat".to_string() } else { sidebar::project_name(&l.rec.cfg.cwd) },
+            )).unwrap_or_default(),
+            sidebar::View::Git => ("Git".to_string(), project.as_deref().map(sidebar::project_name).unwrap_or_default()),
+            sidebar::View::Settings => (t("Einstellungen", "Settings").to_string(), String::new()),
+        };
+        let mut top_actions = vec![];
+        egui::Panel::top("topbar").exact_size(titlebar::HEIGHT).resizable(false).show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.bg))
+            .show(ui, |ui| { top_actions = titlebar::top_bar(ui, &title, &subtitle, self.settings.sidebar_open, maxi); });
+
         let mut pick = k_open;
-        for a in title_actions {
+        for a in top_actions {
+            match a { titlebar::TitleAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; } }
+        }
+        for a in side_actions {
             match a {
-                titlebar::TitleAction::PickProject => pick = true,
-                titlebar::TitleAction::OpenRecent(d) => self.set_project(d),
-                titlebar::TitleAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
+                sidebar::SidebarAction::NewSession => self.new_session(),
+                sidebar::SidebarAction::Select(id) => {
+                    self.open_saved(&id);
+                    self.side.view = sidebar::View::Chat;
+                    // keep sidebar context in sync with the chosen session (search spans all projects)
+                    if let Some(l) = self.active.and_then(|i| self.live.get(i)) {
+                        let (chat_only, cwd) = (l.rec.cfg.chat_only, l.rec.cfg.cwd.clone());
+                        if chat_only { if self.settings.code_mode { self.settings.code_mode = false; self.settings_dirty = true; } }
+                        else if !self.settings.code_mode || project.as_deref().map_or(true, |pp| !sidebar::same_path(pp, &cwd)) {
+                            self.settings.code_mode = true; self.settings.add_recent_project(&cwd); self.settings_dirty = true;
+                        }
+                    }
+                }
+                sidebar::SidebarAction::Rename(id, tt) => { let _ = self.store.rename(&id, &tt); if let Some(l) = self.live.iter_mut().find(|l| l.rec.id == id) { l.rec.title = tt; } self.index_dirty = true; }
+                sidebar::SidebarAction::Delete(id) => {
+                    let _ = self.store.delete(&id); self.index_dirty = true;
+                    if let Some(i) = self.live.iter().position(|l| l.rec.id == id) { self.restart(i); self.live.remove(i); self.active = None; }
+                    if self.active.is_none() { self.switch_context(); }
+                }
+                sidebar::SidebarAction::SwitchView(v) => { self.side.view = v; if v == sidebar::View::Git { self.refresh_git(); } }
+                sidebar::SidebarAction::SetCodeMode(m) => { self.settings.code_mode = m; self.settings_dirty = true; self.switch_context(); }
+                sidebar::SidebarAction::PickProject => pick = true,
+                sidebar::SidebarAction::OpenProject(d) => self.set_project(d),
+                sidebar::SidebarAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
             }
         }
         if k_side { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
         if pick { self.pick_project(); }
-        if k_new { self.new_session(); self.side.view = sidebar::View::Chat; }
-        if k_set { self.side.view = sidebar::View::Settings; self.settings.sidebar_open = true; }
-        if k_git { self.side.view = sidebar::View::Git; self.refresh_git(); }
-
-        let mut side_actions = vec![];
-        if self.settings.sidebar_open {
-            let r = egui::Panel::left("sidebar").default_size(self.settings.sidebar_width).size_range(210.0..=440.0).resizable(true)
-                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(8.0))
-                .show(ui, |ui| { side_actions = sidebar::show(ui, &mut self.side, &items, active_id.as_deref()); });
-            let w = r.response.rect.width();
-            if (w - self.settings.sidebar_width).abs() > 1.0 { self.settings.sidebar_width = w; self.settings_dirty = true; }
+        if k_new { self.new_session(); }
+        if k_set { self.side.view = sidebar::View::Settings; }
+        if k_git { self.settings.code_mode = true; self.side.view = sidebar::View::Git; self.refresh_git(); }
+        if k_zin || k_zout || k_z0 {
+            self.settings.font_size = if k_z0 { 14.0 } else { (self.settings.font_size + if k_zin { 1.0 } else { -1.0 }).clamp(11.0, 22.0) };
+            theme::apply(ui.ctx(), self.settings.theme == settings::Theme::Dark, self.settings.font_size);
+            self.settings_dirty = true;
         }
-        for a in side_actions {
-            match a {
-                sidebar::SidebarAction::NewSession => { self.new_session(); self.side.view = sidebar::View::Chat; }
-                sidebar::SidebarAction::Select(id) => { self.open_saved(&id); self.side.view = sidebar::View::Chat; }
-                sidebar::SidebarAction::Rename(id, t) => { let _ = self.store.rename(&id, &t); if let Some(l) = self.live.iter_mut().find(|l| l.rec.id == id) { l.rec.title = t; } }
-                sidebar::SidebarAction::Delete(id) => { let _ = self.store.delete(&id); if let Some(i) = self.live.iter().position(|l| l.rec.id == id) { self.restart(i); self.live.remove(i); self.active = None; } }
-                sidebar::SidebarAction::SwitchView(v) => { self.side.view = v; if v == sidebar::View::Git { self.refresh_git(); } }
-            }
-        }
-        if self.active.map_or(true, |i| i >= self.live.len()) { if self.live.is_empty() { self.new_session(); } else { self.active = Some(0); } }
+        if self.active.map_or(true, |i| i >= self.live.len()) { self.active = None; self.switch_context(); }
         let idx = self.active.unwrap();
+        if k_esc { if let Some(h) = &self.live[idx].handle { let _ = h.cmd_tx.send(BackendCmd::Interrupt); } self.live[idx].running = false; }
 
+        // ---- Main area ----
         let mut input_actions = vec![];
         let mut chat_actions = vec![];
         let mut git_actions = vec![];
         let mut set_actions = vec![];
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(24, 8))).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 24, right: 24, top: 0, bottom: 10 })).show(ui, |ui| {
             match self.side.view {
                 sidebar::View::Chat => {
                     let l = &self.live[idx];
-                    egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 8))).show(ui, |ui| {
+                    egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
                         input_actions = input::show(ui, &mut self.input, &l.slash, l.running, &l.rec.cfg.model, &l.rec.cfg.backend, &l.rec.cfg.permission_mode);
                     });
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -422,29 +519,35 @@ impl eframe::App for App {
             }
         });
 
-        for a in chat_actions { if let chat::ChatAction::Permission { id, allow } = a {
+        for a in chat_actions {
+            let chat::ChatAction::Permission { id, allow } = a;
             let l = &mut self.live[idx]; l.perm = None;
             if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::PermissionAnswer { id, allow }); }
-        } }
+        }
         for a in input_actions {
             match a {
-                input::InputAction::Send(t) => self.send(t),
+                input::InputAction::Send(tx) => self.send(tx),
                 input::InputAction::Stop => { let l = &mut self.live[idx]; if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::Interrupt); } l.running = false; }
                 input::InputAction::SetModel(m) => { self.live[idx].rec.cfg.model = m.clone(); self.settings.default_model = m; self.settings_dirty = true; self.restart(idx); }
                 input::InputAction::SetBackend(b) => { self.live[idx].rec.cfg.backend = b.clone(); self.settings.default_backend = b; self.settings_dirty = true; self.restart(idx); }
-                input::InputAction::SetPermission(m) => { self.live[idx].rec.cfg.permission_mode = m.clone(); self.settings.default_permission_mode = m; self.settings_dirty = true; self.restart(idx); }
+                input::InputAction::SetPermission(m) => { self.live[idx].rec.cfg.permission_mode = m.clone(); if !self.live[idx].rec.cfg.chat_only { self.settings.default_permission_mode = m; self.settings_dirty = true; } self.restart(idx); }
             }
         }
         for a in git_actions { self.handle_git(a); }
         for a in set_actions {
             match a {
-                settings_view::SettingsAction::SaveApiKey(k) => { self.set_view.status = match settings::set_api_key(&k) { Ok(_) => "API-Key gespeichert.".into(), Err(e) => format!("Fehler: {e}") }; self.set_view.has_key = Some(settings::get_api_key().is_some()); }
+                settings_view::SettingsAction::SaveApiKey(k) => { self.set_view.status = match settings::set_api_key(&k) { Ok(_) => t("API-Key gespeichert.", "API key saved.").into(), Err(e) => format!("{}: {e}", t("Fehler", "Error")) }; self.set_view.has_key = Some(settings::get_api_key().is_some()); }
                 settings_view::SettingsAction::DeleteApiKey => { let _ = settings::delete_api_key(); self.set_view.has_key = Some(false); }
-                settings_view::SettingsAction::Changed => { theme::apply(ui.ctx(), self.settings.theme == settings::Theme::Dark, self.settings.font_size); let _ = self.settings.save(); }
+                settings_view::SettingsAction::Changed => {
+                    crate::ui::i18n::set_english(self.settings.language == settings::Language::En);
+                    theme::apply(ui.ctx(), self.settings.theme == settings::Theme::Dark, self.settings.font_size);
+                    self.chat.reset();
+                    self.settings_dirty = true;
+                }
                 settings_view::SettingsAction::CheckGh => { let g = repo::gh_auth_status(); self.set_view.gh_info = Some(g.message); }
+                settings_view::SettingsAction::OpenDataDir => { let _ = std::process::Command::new("explorer").arg(settings::base_dir()).spawn(); }
             }
         }
-        // Repaint nur während Arbeit nötig (Events lösen selbst Repaints aus)
         if self.live.iter().any(|l| l.running) { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
     }
 
@@ -463,3 +566,4 @@ impl eframe::App for App {
 // change 003 - Eigene Titelleiste (macOS-Stil), Fenster-Zustand und Seitenleisten-Breite persistent, Projektordner-Dialog, Tastenkuerzel Strg+N Strg+, Strg+B Strg+O Strg+Shift+G
 // change 004 - Git: Branches wechseln/erstellen/loeschen, Fetch, Stash push/pop
 // change 005 - Security: neue GitHub-Repos standardmaessig privat
+// change 006 - Neues Layout: Seitenleiste volle Hoehe mit Ampel-Punkten, Chat/Code-Modus, Projekt-Kontext mit eigenen Sessions, Index-Cache, Token-Zaehler, Strg+K, Zoom, Esc stoppt

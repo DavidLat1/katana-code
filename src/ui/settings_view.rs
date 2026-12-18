@@ -1,6 +1,10 @@
-﻿//! Einstellungen: API-Key, CLI-Login-Status, Standardmodell, Theme, Schriftgröße.
-use crate::store::settings::{Settings, Theme};
-use crate::ui::theme;
+﻿//! Settings: general (language, theme, font), Claude (backend, model, permissions, login, API key),
+//! GitHub, shortcuts and about. Laid out as cards with label/control rows.
+use crate::core::{BackendKind, PermissionMode};
+use crate::store::settings::{Language, Settings, Theme};
+use crate::ui::i18n::t;
+use crate::ui::{input, theme};
+use egui::RichText;
 
 #[derive(Default)]
 pub struct SettingsState {
@@ -16,53 +20,160 @@ pub enum SettingsAction {
     DeleteApiKey,
     Changed,
     CheckGh,
+    OpenDataDir,
+}
+
+fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::pal_ui(ui);
+    ui.add_space(14.0);
+    ui.label(RichText::new(title).size(12.5).strong().color(p.dim));
+    ui.add_space(4.0);
+    theme::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        body(ui);
+    });
+}
+
+fn row(ui: &mut egui::Ui, label: &str, hint: &str, control: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::pal_ui(ui);
+    ui.horizontal(|ui| {
+        ui.set_min_height(34.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label));
+            if !hint.is_empty() { ui.label(RichText::new(hint).size(11.5).color(p.dim)); }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+}
+
+pub fn perm_label(m: &PermissionMode) -> &'static str {
+    match m {
+        PermissionMode::Default => t("Fragen", "Ask"),
+        PermissionMode::AcceptEdits => t("Edits automatisch", "Auto-accept edits"),
+        PermissionMode::Plan => t("Plan (nur lesen)", "Plan (read-only)"),
+        PermissionMode::BypassPermissions => t("Autonom", "Autonomous"),
+    }
+}
+
+pub fn backend_label(b: &BackendKind) -> &'static str {
+    match b { BackendKind::Cli => t("Claude Abo (CLI)", "Claude plan (CLI)"), BackendKind::Api => t("API-Key", "API key") }
 }
 
 pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<SettingsAction> {
     let mut a = Vec::new();
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new("Einstellungen").family(theme::serif()).size(24.0));
-    ui.add_space(12.0);
-
-    ui.strong("Claude Abo (CLI)");
-    match st.cli_logged_in {
-        Some(true) => { ui.label("✔ Claude CLI ist eingeloggt – Abo wird genutzt."); }
-        Some(false) => { ui.label("✘ Nicht eingeloggt. Im Terminal `claude` starten und /login ausführen."); }
-        None => {}
-    }
-    ui.add_space(10.0);
-
-    ui.strong("Anthropic API-Key");
-    ui.label(match st.has_key { Some(true) => "Ein Key ist sicher gespeichert (Windows-Anmeldeinformationsverwaltung).", _ => "Noch kein Key gespeichert." });
+    let p = theme::pal_ui(ui);
+    let w = ui.available_width().min(720.0);
+    let pad = ((ui.available_width() - w) / 2.0).max(0.0);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.api_key_input).password(true).hint_text("sk-ant-…").desired_width(320.0));
-        if ui.button("Speichern").clicked() && !st.api_key_input.trim().is_empty() {
-            a.push(SettingsAction::SaveApiKey(st.api_key_input.trim().to_string()));
-            st.api_key_input.clear();
-        }
-        if ui.button("Löschen").clicked() { a.push(SettingsAction::DeleteApiKey); }
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            ui.add_space(18.0);
+            ui.label(RichText::new(t("Einstellungen", "Settings")).family(theme::serif()).size(28.0));
+
+            section(ui, t("ALLGEMEIN", "GENERAL"), |ui| {
+                row(ui, t("Sprache", "Language"), "", |ui| {
+                    let mut ch = false;
+                    ch |= ui.selectable_value(&mut s.language, Language::En, "English").changed();
+                    ch |= ui.selectable_value(&mut s.language, Language::De, "Deutsch").changed();
+                    if ch { a.push(SettingsAction::Changed); }
+                });
+                ui.separator();
+                row(ui, t("Erscheinungsbild", "Appearance"), "", |ui| {
+                    let mut ch = false;
+                    ch |= ui.selectable_value(&mut s.theme, Theme::Light, t("Hell", "Light")).changed();
+                    ch |= ui.selectable_value(&mut s.theme, Theme::Dark, t("Dunkel", "Dark")).changed();
+                    if ch { a.push(SettingsAction::Changed); }
+                });
+                ui.separator();
+                row(ui, t("Schriftgröße", "Font size"), t("Auch mit Strg + / Strg − / Strg 0", "Also Ctrl + / Ctrl − / Ctrl 0"), |ui| {
+                    if ui.add(egui::Slider::new(&mut s.font_size, 11.0..=22.0).step_by(0.5)).changed() { a.push(SettingsAction::Changed); }
+                });
+            });
+
+            section(ui, "CLAUDE", |ui| {
+                row(ui, t("Verbindung", "Connection"), t("Standard für neue Sessions", "Default for new sessions"), |ui| {
+                    egui::ComboBox::from_id_salt("set_backend").selected_text(backend_label(&s.default_backend)).show_ui(ui, |ui| {
+                        for b in [BackendKind::Cli, BackendKind::Api] {
+                            if ui.selectable_label(s.default_backend == b, backend_label(&b)).clicked() { s.default_backend = b; a.push(SettingsAction::Changed); }
+                        }
+                    });
+                });
+                ui.separator();
+                row(ui, t("Modell", "Model"), "", |ui| {
+                    egui::ComboBox::from_id_salt("set_model").selected_text(s.default_model.clone()).show_ui(ui, |ui| {
+                        for m in input::MODELS {
+                            if ui.selectable_label(s.default_model == *m, *m).clicked() { s.default_model = m.to_string(); a.push(SettingsAction::Changed); }
+                        }
+                    });
+                });
+                ui.separator();
+                row(ui, t("Berechtigungen", "Permissions"), t("Was Claude ohne Rückfrage darf", "What Claude may do without asking"), |ui| {
+                    egui::ComboBox::from_id_salt("set_perm").selected_text(perm_label(&s.default_permission_mode)).show_ui(ui, |ui| {
+                        for m in [PermissionMode::Default, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::BypassPermissions] {
+                            if ui.selectable_label(s.default_permission_mode == m, perm_label(&m)).clicked() { s.default_permission_mode = m; a.push(SettingsAction::Changed); }
+                        }
+                    });
+                });
+                ui.separator();
+                let (ok, txt) = match st.cli_logged_in {
+                    Some(true) => (true, t("Eingeloggt – dein Abo wird genutzt", "Logged in – your plan is used")),
+                    _ => (false, t("Nicht eingeloggt – im Terminal `claude` starten und /login", "Not logged in – run `claude` in a terminal and /login")),
+                };
+                row(ui, t("Claude CLI", "Claude CLI"), txt, |ui| {
+                    ui.label(RichText::new(if ok { "●" } else { "○" }).color(if ok { p.green } else { p.red }));
+                });
+                ui.separator();
+                let hint = match st.has_key { Some(true) => t("Sicher im Windows-Schlüsselbund gespeichert", "Stored securely in Windows Credential Manager"), _ => t("Noch kein Key gespeichert", "No key stored yet") };
+                row(ui, t("Anthropic API-Key", "Anthropic API key"), hint, |ui| {
+                    if st.has_key == Some(true) && ui.button(t("Löschen", "Remove")).clicked() { a.push(SettingsAction::DeleteApiKey); }
+                    if ui.button(t("Speichern", "Save")).clicked() && !st.api_key_input.trim().is_empty() {
+                        a.push(SettingsAction::SaveApiKey(st.api_key_input.trim().to_string()));
+                        st.api_key_input.clear();
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut st.api_key_input).password(true).hint_text("sk-ant-…").desired_width(220.0));
+                });
+                if !st.status.is_empty() { ui.label(RichText::new(&st.status).size(12.0).color(p.dim)); }
+            });
+
+            section(ui, "GITHUB", |ui| {
+                row(ui, "GitHub CLI (gh)", st.gh_info.as_deref().unwrap_or(t("Für Repo-Erstellung und Pull Requests", "For repo creation and pull requests")), |ui| {
+                    if ui.button(t("Status prüfen", "Check status")).clicked() { a.push(SettingsAction::CheckGh); }
+                });
+            });
+
+            section(ui, t("TASTENKÜRZEL", "KEYBOARD SHORTCUTS"), |ui| {
+                let keys: &[(&str, &str, &str)] = &[
+                    ("Strg+N", "Neue Session", "New session"),
+                    ("Strg+O", "Projektordner öffnen", "Open project folder"),
+                    ("Strg+K", "Sessions durchsuchen", "Search sessions"),
+                    ("Strg+B", "Seitenleiste ein/aus", "Toggle sidebar"),
+                    ("Strg+,", "Einstellungen", "Settings"),
+                    ("Strg+Shift+G", "Git", "Git"),
+                    ("Strg + / − / 0", "Schrift größer / kleiner / Standard", "Font bigger / smaller / reset"),
+                    ("Esc", "Antwort stoppen", "Stop response"),
+                    ("Tab", "Befehl oder @Datei vervollständigen", "Complete command or @file"),
+                ];
+                egui::Grid::new("keys").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                    for &(k, de, en) in keys {
+                        let k = if crate::ui::i18n::en() { k.replace("Strg", "Ctrl") } else { k.to_string() };
+                        ui.label(RichText::new(k).monospace().color(p.accent));
+                        ui.label(t(de, en));
+                        ui.end_row();
+                    }
+                });
+            });
+
+            section(ui, t("ÜBER", "ABOUT"), |ui| {
+                row(ui, &format!("Katana Code {}", env!("CARGO_PKG_VERSION")), t("Daten, Sessions und Einstellungen", "Data, sessions and settings"), |ui| {
+                    if ui.button(t("Datenordner öffnen", "Open data folder")).clicked() { a.push(SettingsAction::OpenDataDir); }
+                });
+            });
+            ui.add_space(30.0);
+        });
     });
-    ui.add_space(10.0);
-
-    ui.strong("Darstellung");
-    ui.horizontal(|ui| {
-        let mut ch = false;
-        ch |= ui.selectable_value(&mut s.theme, Theme::Dark, "Dunkel").changed();
-        ch |= ui.selectable_value(&mut s.theme, Theme::Light, "Hell").changed();
-        ch |= ui.add(egui::Slider::new(&mut s.font_size, 11.0..=20.0).text("Schriftgröße")).changed();
-        if ch { a.push(SettingsAction::Changed); }
-    });
-    ui.add_space(10.0);
-
-    ui.strong("Standardmodell");
-    if ui.text_edit_singleline(&mut s.default_model).lost_focus() { a.push(SettingsAction::Changed); }
-    ui.add_space(10.0);
-
-    ui.strong("GitHub (gh)");
-    if ui.button("Status prüfen").clicked() { a.push(SettingsAction::CheckGh); }
-    if let Some(i) = &st.gh_info { ui.label(i); }
-    if !st.status.is_empty() { ui.add_space(6.0); ui.label(&st.status); }
     a
 }
 
 // change 001 - Einstellungsansicht
+// change 002 - Komplett neu: Karten-Layout, Sprache Deutsch/Englisch, Standard-Verbindung, Modell, Berechtigungen, Tastenkuerzel, Ueber

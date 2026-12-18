@@ -1,85 +1,116 @@
-//! Eigene Titelleiste im macOS-Stil: drei farbige Punkte links, Titel mittig, Projektwahl rechts.
+//! macOS-style window chrome: traffic lights with real vector glyphs, draggable regions, slim top bar.
+use super::i18n::t;
 use super::theme::pal_ui;
-use egui::{Color32, Sense, ViewportCommand};
-use std::path::PathBuf;
+use egui::{Color32, Pos2, Rect, Sense, Stroke, ViewportCommand, pos2, vec2};
+
+pub const HEIGHT: f32 = 44.0;
+const R: f32 = 6.0;
+const GAP: f32 = 20.0;
 
 pub enum TitleAction {
-    PickProject,
-    OpenRecent(PathBuf),
     ToggleSidebar,
 }
 
-pub const HEIGHT: f32 = 40.0;
+/// Width taken by the three lights incl. padding.
+pub const LIGHTS_W: f32 = 14.0 + GAP * 2.0 + R * 2.0 + 14.0;
 
-fn light(ui: &mut egui::Ui, x: f32, cy: f32, col: Color32, glyph: &str, show_glyph: bool) -> egui::Response {
-    let c = egui::pos2(x, cy);
-    let r = egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0));
-    let resp = ui.interact(r, ui.id().with(glyph), Sense::click());
-    let fill = if resp.hovered() { col } else { col.gamma_multiply(0.92) };
-    ui.painter().circle_filled(c, 6.5, fill);
-    ui.painter().circle_stroke(c, 6.5, egui::Stroke::new(0.8, Color32::from_black_alpha(60)));
-    if show_glyph {
-        ui.painter().text(c, egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(10.0), Color32::from_black_alpha(190));
-    }
-    resp
+/// Makes `rect` a window drag handle (double-click toggles maximize).
+pub fn drag_region(ui: &mut egui::Ui, rect: Rect, maximized: bool) {
+    let r = ui.interact(rect, ui.id().with("win_drag"), Sense::click_and_drag());
+    if r.drag_started_by(egui::PointerButton::Primary) { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
+    if r.double_clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized)); }
 }
 
-/// `title`: Sessiontitel, `project`: Ordnername, `recent`: zuletzt genutzte Projekte.
-pub fn show(ui: &mut egui::Ui, title: &str, project: &str, recent: &[PathBuf], maximized: bool) -> Vec<TitleAction> {
+fn glyph_close(p: &egui::Painter, c: Pos2, col: Color32) {
+    let d = 2.6;
+    let s = Stroke::new(1.3, col);
+    p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], s);
+    p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], s);
+}
+
+fn glyph_min(p: &egui::Painter, c: Pos2, col: Color32) {
+    p.line_segment([c + vec2(-3.2, 0.0), c + vec2(3.2, 0.0)], Stroke::new(1.4, col));
+}
+
+/// macOS "zoom" glyph: two opposing filled triangles on the diagonal.
+fn glyph_zoom(p: &egui::Painter, c: Pos2, col: Color32) {
+    let a = 3.4;
+    let g = 0.7;
+    p.add(egui::Shape::convex_polygon(vec![c + vec2(-a, -a), c + vec2(a - 2.0 * g - 1.2, -a), c + vec2(-a, a - 2.0 * g - 1.2)], col, Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(vec![c + vec2(a, a), c + vec2(-a + 2.0 * g + 1.2, a), c + vec2(a, -a + 2.0 * g + 1.2)], col, Stroke::NONE));
+}
+
+/// Draws the three lights with their left edge at `x`, vertically centered on `cy`.
+pub fn traffic_lights(ui: &mut egui::Ui, x: f32, cy: f32, maximized: bool) {
+    let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+    let c0 = pos2(x + R, cy);
+    let group = Rect::from_min_max(pos2(x - 4.0, cy - R - 4.0), pos2(x + 2.0 * GAP + 2.0 * R + 4.0, cy + R + 4.0));
+    let hover = ui.rect_contains_pointer(group);
+    let colors = [
+        (Color32::from_rgb(0xFF, 0x5F, 0x57), Color32::from_rgb(0xE2, 0x46, 0x3F), Color32::from_rgb(0x4D, 0x00, 0x00)),
+        (Color32::from_rgb(0xFE, 0xBC, 0x2E), Color32::from_rgb(0xE1, 0xA1, 0x16), Color32::from_rgb(0x99, 0x57, 0x00)),
+        (Color32::from_rgb(0x28, 0xC8, 0x40), Color32::from_rgb(0x14, 0xAE, 0x2E), Color32::from_rgb(0x00, 0x65, 0x00)),
+    ];
+    let grey = if ui.visuals().dark_mode { Color32::from_gray(0x4A) } else { Color32::from_gray(0xD0) };
+    for (i, (fill, rim, glyph)) in colors.iter().enumerate() {
+        let c = c0 + vec2(i as f32 * GAP, 0.0);
+        let r = ui.interact(Rect::from_center_size(c, vec2(2.0 * R + 4.0, 2.0 * R + 4.0)), ui.id().with(("light", i)), Sense::click());
+        let active = focused || hover;
+        let painter = ui.painter();
+        let f = if !active { grey } else if r.is_pointer_button_down_on() { fill.linear_multiply(0.8) } else { *fill };
+        painter.circle_filled(c, R, f);
+        painter.circle_stroke(c, R - 0.25, Stroke::new(0.5, if active { *rim } else { grey }));
+        if hover {
+            match i { 0 => glyph_close(painter, c, *glyph), 1 => glyph_min(painter, c, *glyph), _ => glyph_zoom(painter, c, *glyph) }
+        }
+        if r.clicked() {
+            let cmd = match i { 0 => ViewportCommand::Close, 1 => ViewportCommand::Minimized(true), _ => ViewportCommand::Maximized(!maximized) };
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+    }
+}
+
+/// Sidebar toggle icon (two-pane glyph), returns true on click.
+pub fn sidebar_button(ui: &mut egui::Ui, center: Pos2) -> bool {
+    let p = pal_ui(ui);
+    let rect = Rect::from_center_size(center, vec2(28.0, 26.0));
+    let r = ui.interact(rect, ui.id().with(("sb_toggle", center.x as i32)), Sense::click());
+    if r.hovered() { ui.painter().rect_filled(rect, 7, p.card_hover); }
+    let col = if r.hovered() { p.text } else { p.dim };
+    let b = Rect::from_center_size(center, vec2(15.0, 12.0));
+    ui.painter().rect_stroke(b, 3, Stroke::new(1.3, col), egui::StrokeKind::Inside);
+    ui.painter().line_segment([pos2(b.min.x + 5.0, b.min.y + 1.0), pos2(b.min.x + 5.0, b.max.y - 1.0)], Stroke::new(1.3, col));
+    r.on_hover_text(t("Seitenleiste (Strg+B)", "Sidebar (Ctrl+B)")).clicked()
+}
+
+/// Slim top bar over the main area. Shows lights only when the sidebar is hidden.
+pub fn top_bar(ui: &mut egui::Ui, title: &str, subtitle: &str, sidebar_open: bool, maximized: bool) -> Vec<TitleAction> {
     let p = pal_ui(ui);
     let mut actions = Vec::new();
     let rect = ui.max_rect();
-
-    // Ziehen / Doppelklick auf der ganzen Leiste (Buttons liegen darüber und haben Vorrang).
-    let bar = ui.interact(rect, ui.id().with("drag"), Sense::click_and_drag());
-    if bar.drag_started_by(egui::PointerButton::Primary) { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
-    if bar.double_clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized)); }
-
-    // Ampel-Punkte
+    drag_region(ui, rect, maximized);
     let cy = rect.center().y;
-    let x0 = rect.min.x + 20.0;
-    let group = egui::Rect::from_min_max(egui::pos2(x0 - 10.0, cy - 10.0), egui::pos2(x0 + 58.0, cy + 10.0));
-    let hover = ui.rect_contains_pointer(group);
-    if light(ui, x0, cy, Color32::from_rgb(0xFF, 0x5F, 0x57), "×", hover).clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Close); }
-    if light(ui, x0 + 22.0, cy, Color32::from_rgb(0xFE, 0xBC, 0x2E), "−", hover).clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)); }
-    if light(ui, x0 + 44.0, cy, Color32::from_rgb(0x28, 0xC8, 0x40), if maximized { "↙" } else { "↗" }, hover).clicked() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    let mut x = rect.min.x + 12.0;
+    if !sidebar_open {
+        traffic_lights(ui, rect.min.x + 14.0, cy, maximized);
+        x = rect.min.x + LIGHTS_W;
+        if sidebar_button(ui, pos2(x + 14.0, cy)) { actions.push(TitleAction::ToggleSidebar); }
+        x += 36.0;
     }
-
-    // Seitenleiste ein-/ausblenden
-    let tb = egui::Rect::from_center_size(egui::pos2(x0 + 86.0, cy), egui::vec2(28.0, 26.0));
-    let r = ui.interact(tb, ui.id().with("sb"), Sense::click());
-    if r.hovered() { ui.painter().rect_filled(tb, 7, p.card_hover); }
-    ui.painter().text(tb.center(), egui::Align2::CENTER_CENTER, "☰", egui::FontId::proportional(15.0), p.dim);
-    if r.on_hover_text("Seitenleiste (Strg+B)").clicked() { actions.push(TitleAction::ToggleSidebar); }
-
-    // Titel mittig
-    let mut t = title.to_string();
-    if t.chars().count() > 60 { t = t.chars().take(59).collect::<String>() + "…"; }
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(13.0), p.dim);
-
-    // Projektwahl rechts
-    let w = 190.0;
-    let br = egui::Rect::from_min_size(egui::pos2(rect.max.x - w - 16.0, cy - 14.0), egui::vec2(w, 28.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-        let label = format!("📁  {}  ▾", if project.is_empty() { "Projekt wählen" } else { project });
-        let resp = ui.menu_button(egui::RichText::new(label).size(13.0), |ui| {
-            if ui.button("Ordner öffnen …   Strg+O").clicked() { actions.push(TitleAction::PickProject); ui.close(); }
-            if !recent.is_empty() {
-                ui.separator();
-                ui.label(egui::RichText::new("Zuletzt verwendet").small().color(p.dim));
-                for d in recent.iter().take(10) {
-                    let name = d.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string());
-                    if ui.button(name).on_hover_text(d.display().to_string()).clicked() { actions.push(TitleAction::OpenRecent(d.clone())); ui.close(); }
-                }
-            }
-        });
-        let _ = resp;
-    });
-
-    // Trennlinie unten
-    ui.painter().hline(rect.x_range(), rect.max.y - 0.5, egui::Stroke::new(1.0, p.border));
+    let _ = x;
+    let mut tt = title.to_string();
+    if tt.chars().count() > 70 { tt = tt.chars().take(69).collect::<String>() + "…"; }
+    let galley = ui.painter().layout_no_wrap(tt, egui::FontId::proportional(13.5), p.text);
+    let w = galley.size().x;
+    let sub = ui.painter().layout_no_wrap(subtitle.to_string(), egui::FontId::proportional(12.0), p.dim);
+    let total = w + if subtitle.is_empty() { 0.0 } else { sub.size().x + 10.0 };
+    let start = pos2(rect.center().x - total / 2.0, cy - galley.size().y / 2.0);
+    ui.painter().galley(start, galley, p.text);
+    if !subtitle.is_empty() {
+        ui.painter().galley(pos2(start.x + w + 10.0, cy - sub.size().y / 2.0), sub, p.dim);
+    }
     actions
 }
 
 // change 001 - titlebar.rs: macOS-Titelleiste mit Ampel-Punkten, Drag, Projektwahl
+// change 002 - Ampel-Punkte mit echten macOS-Vektor-Icons, grau bei inaktivem Fenster, Seitenleisten-Icon, Projektwahl in die Seitenleiste verschoben

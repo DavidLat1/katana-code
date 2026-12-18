@@ -6,3 +6,5 @@ pub mod input;
 pub mod git_panel;
 pub mod settings_view;
 pub mod titlebar;
+pub mod i18n;
+pub mod icons;

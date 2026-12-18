@@ -27,6 +27,9 @@ pub struct SessionConfig {
     pub permission_mode: PermissionMode,
     pub system_prompt_append: Option<String>,
     pub resume_id: Option<String>, // CLI: --resume <id>
+    /// Chat mode: general conversation outside a project (read-only, no edits).
+    #[serde(default)]
+    pub chat_only: bool,
 }
 
 /// Ereignisse Backend -> UI (ueber std mpsc, UI pollt pro Frame, ruft ctx.request_repaint()).
@@ -85,4 +88,14 @@ pub struct SessionRecord {
     pub created_unix: u64,
     pub updated_unix: u64,
     pub total_cost_usd: f64,
+    #[serde(default)]
+    pub tokens_in: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
+    #[serde(default)]
+    pub turns: u32,
+    /// Input tokens of the last turn = current context size.
+    #[serde(default)]
+    pub last_context: u64,
 }
+// change 001 - SessionConfig chat_only und Token-Zaehler in SessionRecord

@@ -22,6 +22,10 @@ pub struct IndexEntry {
     pub updated_unix: u64,
     pub cost_usd: f64,
     pub source: Source,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub chat_only: bool,
 }
 
 pub struct Store { dir: PathBuf }
@@ -62,7 +66,7 @@ pub fn new_record(cfg: SessionConfig) -> SessionRecord {
         blocks: Vec::new(),
         created_unix: t,
         updated_unix: t,
-        total_cost_usd: 0.0,
+        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0,
     }
 }
 
@@ -95,6 +99,8 @@ impl Store {
             updated_unix: rec.updated_unix,
             cost_usd: rec.total_cost_usd,
             source: Source::Local,
+            tokens: rec.tokens_in + rec.tokens_out,
+            chat_only: rec.cfg.chat_only,
         };
         atomic_write(&self.path(&rec.id), &serde_json::to_vec(rec)?)?;
         atomic_write(&self.meta_path(&rec.id), &serde_json::to_vec(&meta)?)?;
@@ -185,7 +191,7 @@ impl SessionRecord {
             blocks: self.blocks.iter().find(|b| matches!(b, Block::User(_))).cloned().into_iter().collect(),
             created_unix: 0,
             updated_unix: 0,
-            total_cost_usd: 0.0,
+            total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0,
         }
     }
 }
@@ -269,7 +275,7 @@ pub fn list_cli_index() -> Vec<IndexEntry> {
             }
             let Some(cwd) = cwd else { continue }; // Datei ohne cwd (z.B. nur Metadaten) ueberspringen
             if title.is_empty() { continue; }       // leere Session
-            out.push(IndexEntry { id: format!("{CLI_PREFIX}{sid}"), title, cwd, updated_unix: mtime_unix(&p), cost_usd: 0.0, source: Source::ClaudeCli });
+            out.push(IndexEntry { id: format!("{CLI_PREFIX}{sid}"), title, cwd, updated_unix: mtime_unix(&p), cost_usd: 0.0, source: Source::ClaudeCli, tokens: 0, chat_only: false });
         }
     }
     out.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
@@ -370,12 +376,13 @@ pub fn import_cli(id: &str) -> anyhow::Result<SessionRecord> {
             permission_mode: PermissionMode::Default,
             system_prompt_append: None,
             resume_id: Some(sid.to_string()),
+            chat_only: false,
         },
         cli_session_id: Some(sid.to_string()),
         blocks,
         created_unix: first_ts.unwrap_or(mtime),
         updated_unix: last_ts.unwrap_or(mtime),
-        total_cost_usd: 0.0,
+        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0,
     };
     auto_title(&mut rec);
     Ok(rec)
@@ -391,7 +398,7 @@ mod tests {
         p
     }
     fn cfg(cwd: &str) -> SessionConfig {
-        SessionConfig { backend: BackendKind::Api, model: "sonnet".into(), cwd: cwd.into(), permission_mode: PermissionMode::Default, system_prompt_append: None, resume_id: None }
+        SessionConfig { backend: BackendKind::Api, model: "sonnet".into(), cwd: cwd.into(), permission_mode: PermissionMode::Default, system_prompt_append: None, resume_id: None, chat_only: false }
     }
 
     #[test]
@@ -458,3 +465,4 @@ mod tests {
 }
 
 // change 001 - Store fuer Sessions (atomar, Meta-Index, lazy), Gruppierung, Auto-Titel, CLI-Import
+// change 002 - Token-Zaehler und chat_only im Index

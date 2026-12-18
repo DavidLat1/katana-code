@@ -11,6 +11,9 @@ const KEYRING_USER: &str = "anthropic-api-key";
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Theme { Dark, Light }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Language { #[default] De, En }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -28,6 +31,9 @@ pub struct Settings {
     pub maximized: bool,
     pub sidebar_width: f32,
     pub sidebar_open: bool,
+    pub language: Language,
+    /// Sidebar mode: true = Code (projects), false = Chat.
+    pub code_mode: bool,
     /// Platzhalter: Aktion -> Tastenkuerzel (z.B. "new_session" -> "Ctrl+N").
     pub hotkeys: std::collections::BTreeMap<String, String>,
 }
@@ -49,6 +55,8 @@ impl Default for Settings {
             maximized: false,
             sidebar_width: 270.0,
             sidebar_open: true,
+            language: Language::De,
+            code_mode: true,
             hotkeys: std::collections::BTreeMap::new(),
         }
     }
@@ -188,3 +196,4 @@ mod tests {
 // change 001 - Settings, atomic_write, API-Key via keyring mit Datei-Fallback, CLI-Login-Erkennung
 // change 002 - Felder fuer Fensterposition, Maximiert-Status, Seitenleiste
 // change 003 - Security: kein Klartext-Fallback fuer den API-Key ausserhalb von Tests - Migration von apikey.txt in den Schluesselbund
+// change 004 - Sprache und Seitenleisten-Modus Chat oder Code

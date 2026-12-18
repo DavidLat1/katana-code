@@ -627,6 +627,7 @@ mod tests {
             permission_mode: PermissionMode::Plan,
             system_prompt_append: Some("x".into()),
             resume_id: None,
+            chat_only: false,
         };
         let a = build_args(&cfg, Some("sid"));
         assert!(a.windows(2).any(|w| w == ["--resume", "sid"]));
@@ -636,3 +637,4 @@ mod tests {
 }
 
 // change 001 - CLI-Backend: spawn, Actor-Loop, stream-json Parser, Permission-Protokoll, Tests
+// change 002 - Test an chat_only angepasst
