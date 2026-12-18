@@ -28,7 +28,7 @@ pub struct PullRequest {
     pub author: String,
 }
 
-const GITIGNORE_DEFAULT: &str = "target/\nnode_modules/\n.env\n.claude/\n";
+const GITIGNORE_DEFAULT: &str = "target/\nnode_modules/\n.env\n.env.*\n.claude/\n*.pem\n*.key\nid_rsa*\n*.pfx\napikey.txt\n.credentials.json\n";
 
 /// Saeubert einen Repo-Namen: Leerzeichen -> '-', Umlaute transliterieren, nur [A-Za-z0-9-_].
 pub fn sanitize_repo_name(name: &str) -> String {
@@ -243,3 +243,4 @@ mod tests {
 }
 
 // change 001 - repo.rs: create_repo, gh_auth_status, create_pr, list_prs, Namens-Saeuberung mit Tests
+// change 002 - Security: breitere Default-.gitignore fuer Geheimnisse

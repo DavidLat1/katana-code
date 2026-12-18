@@ -104,21 +104,22 @@ impl Settings {
     }
 }
 
-// ---------------- API-Key ----------------
-// Primaer: Windows Credential Manager (keyring). Fallback (z.B. kein Keyring-Dienst):
-// Datei `apikey.txt` im Basisverzeichnis - Klartext, unverschluesselt - nur Notloesung.
-// Ist `KATANA_DATA_DIR` gesetzt (Tests), wird nur die Fallback-Datei benutzt.
+// ---------------- API key ----------------
+// Stored in the Windows Credential Manager (keyring) only. A plaintext file is used solely under cfg!(test).
+// A legacy plaintext file (apikey.txt) is migrated into the keyring and deleted.
 
 fn fallback_path() -> PathBuf { base_dir().join("apikey.txt") }
-fn use_keyring() -> bool { std::env::var_os("KATANA_DATA_DIR").is_none() }
+fn use_keyring() -> bool { !cfg!(test) }
+
+fn entry() -> Option<keyring::Entry> { keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok() }
 
 pub fn get_api_key() -> Option<String> {
     if use_keyring() {
-        if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-            if let Ok(k) = e.get_password() {
-                if !k.is_empty() { return Some(k); }
-            }
-        }
+        if let Some(k) = entry().and_then(|e| e.get_password().ok()).filter(|k| !k.is_empty()) { return Some(k); }
+        // migrate legacy plaintext key
+        let legacy = std::fs::read_to_string(fallback_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+        if entry().map_or(false, |e| e.set_password(&legacy).is_ok()) { let _ = std::fs::remove_file(fallback_path()); }
+        return Some(legacy);
     }
     std::fs::read_to_string(fallback_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -126,23 +127,17 @@ pub fn get_api_key() -> Option<String> {
 pub fn set_api_key(key: &str) -> anyhow::Result<()> {
     let key = key.trim();
     if use_keyring() {
-        if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-            if e.set_password(key).is_ok() {
-                let _ = std::fs::remove_file(fallback_path());
-                return Ok(());
-            }
-        }
+        let e = entry().ok_or_else(|| anyhow::anyhow!("Windows Credential Manager not available - key NOT saved"))?;
+        e.set_password(key).map_err(|e| anyhow::anyhow!("Could not store key securely: {e}"))?;
+        let _ = std::fs::remove_file(fallback_path());
+        return Ok(());
     }
     atomic_write(&fallback_path(), key.as_bytes())?;
     Ok(())
 }
 
 pub fn delete_api_key() -> anyhow::Result<()> {
-    if use_keyring() {
-        if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-            let _ = e.delete_credential();
-        }
-    }
+    if use_keyring() { if let Some(e) = entry() { let _ = e.delete_credential(); } }
     let _ = std::fs::remove_file(fallback_path());
     Ok(())
 }
@@ -192,3 +187,4 @@ mod tests {
 
 // change 001 - Settings, atomic_write, API-Key via keyring mit Datei-Fallback, CLI-Login-Erkennung
 // change 002 - Felder fuer Fensterposition, Maximiert-Status, Seitenleiste
+// change 003 - Security: kein Klartext-Fallback fuer den API-Key ausserhalb von Tests - Migration von apikey.txt in den Schluesselbund

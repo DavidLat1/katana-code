@@ -1,78 +1,84 @@
 <div align="center">
 
+**English** | [Deutsch](README.de.md)
+
 # ⚔️ Katana Code
 
-**Eine native, blitzschnelle Desktop-App für KI-gestütztes Programmieren mit Claude.**
-Geschrieben in Rust. Kein Electron, kein Browser, kein Ballast.
+**A native, lightning-fast desktop app for AI-assisted coding with Claude.**
+Written in Rust. No Electron, no browser, no bloat.
 
 ![Rust](https://img.shields.io/badge/Rust-2024-D97757?logo=rust&logoColor=white)
 ![egui](https://img.shields.io/badge/UI-egui%200.38-262624)
-![Plattform](https://img.shields.io/badge/Plattform-Windows-0078D4?logo=windows&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)
 ![Renderer](https://img.shields.io/badge/Renderer-DX12%20%2F%20wgpu-5E5CE6)
-![Tests](https://img.shields.io/badge/Tests-30%20bestanden-7FC88A)
+![Tests](https://img.shields.io/badge/Tests-31%20passing-7FC88A)
 
 </div>
 
 ---
 
-## Was ist Katana Code?
+## What is Katana Code?
 
-Katana Code ist ein Coding-Agent als **eigenständige Desktop-Anwendung**: Du wählst einen Projektordner, chattest mit Claude, und Claude liest, ändert und testet Code direkt in deinem Projekt. Dazu kommt ein vollwertiger Git-Client, sodass du nie zwischen Terminal, Editor und Browser wechseln musst.
+Katana Code is a coding agent as a **standalone desktop application**: pick a project folder, chat with Claude, and Claude reads, edits and tests code right in your project. A full Git client is built in, so you never have to juggle terminal, editor and browser.
 
-Die Oberfläche ist an die warme, ruhige Optik von Claude angelehnt, läuft aber komplett nativ. Das Ergebnis ist eine App, die sich wie ein Mac-Programm anfühlt, sofort startet und kaum Arbeitsspeicher braucht.
+The interface follows the warm, calm look of Claude, yet runs completely natively. The result feels like a Mac app, starts instantly and uses very little memory.
 
 ## ✨ Highlights
 
 | | |
 |---|---|
-| 🪟 **macOS-Titelleiste** | Eigene Fensterleiste mit rot/gelb/grünen Ampel-Punkten statt der Windows-Standardleiste. Ziehen zum Verschieben, Doppelklick zum Maximieren. |
-| 💬 **Zwei Backends** | **CLI-Modus** nutzt dein Claude-Abo über die `claude`-CLI. **API-Modus** spricht direkt mit der Anthropic-API und bringt eigene Tools mit. |
-| 🛠️ **Agent mit Werkzeugen** | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch` und `TodoWrite`, mit Pfadbegrenzung auf das Projekt. |
-| 🔐 **Berechtigungen** | Jeder riskante Tool-Aufruf kann bestätigt oder abgelehnt werden. Der Berechtigungsmodus ist pro Session wählbar. |
-| 🌿 **Integrierter Git-Client** | Status, Diff mit Farbmarkierung, Stage/Unstage/Verwerfen, Commit, Push, Pull, Fetch, Branches, Stash und Verlauf. |
-| 🤖 **Commit-Nachrichten per KI** | Ein Klick, und Claude schreibt die Commit-Nachricht aus deinem Diff. |
-| 🚀 **Repo auf GitHub erstellen** | Mit `/create_repo` wird aus dem Projektordner ein GitHub-Repo, inklusive Push (über `gh`). |
-| 💾 **Alles bleibt gespeichert** | Sessions, Fenstergröße und -position, Maximiert-Status, Seitenleisten-Breite, Theme, Schriftgröße, Modell und Backend. |
-| 🌗 **Dunkel und Hell** | Zwei sorgfältig abgestimmte Paletten, Schriftgröße stufenlos einstellbar. |
-| 🔑 **Sicherer API-Key** | Der Key liegt in der Windows-Anmeldeinformationsverwaltung, nicht in einer Klartextdatei. |
+| 🪟 **macOS-style title bar** | Custom window bar with red/yellow/green traffic lights instead of the Windows default. Drag to move, double-click to maximize. |
+| 💬 **Two backends** | **CLI mode** uses your Claude subscription through the `claude` CLI. **API mode** talks to the Anthropic API directly and ships its own tools. |
+| 🛠️ **Agent with tools** | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch` and `TodoWrite`, confined to your project folder. |
+| 🔐 **Permissions** | Every risky tool call can be approved or denied. The permission mode is selectable per session. |
+| 🌿 **Built-in Git client** | Status, colored diffs, stage/unstage/discard, commit, push, pull, fetch, branches, stash and history. |
+| 🤖 **AI commit messages** | One click and Claude writes the commit message from your diff. |
+| 🚀 **Create a GitHub repo** | `/create_repo` turns the project folder into a GitHub repo and pushes it (via `gh`). Private by default. |
+| 💾 **Everything is remembered** | Sessions, window size and position, maximized state, sidebar width, theme, font size, model and backend. |
+| 🌗 **Dark and light** | Two carefully tuned palettes, continuously adjustable font size. |
+| 🔑 **Secure API key** | The key lives in the Windows Credential Manager, never in a plaintext file. |
 
-## 🖥️ Bedienung
+## 🖥️ Usage
 
-### Tastenkürzel
+### Keyboard shortcuts
 
-| Kürzel | Aktion |
+| Shortcut | Action |
 |---|---|
-| `Strg` + `N` | Neue Session |
-| `Strg` + `O` | Projektordner öffnen |
-| `Strg` + `B` | Seitenleiste ein-/ausblenden |
-| `Strg` + `,` | Einstellungen |
-| `Strg` + `Shift` + `G` | Git-Ansicht |
-| `Enter` / `Shift` + `Enter` | Senden / neue Zeile |
+| `Ctrl` + `N` | New session |
+| `Ctrl` + `O` | Open project folder |
+| `Ctrl` + `B` | Toggle sidebar |
+| `Ctrl` + `,` | Settings |
+| `Ctrl` + `Shift` + `G` | Git view |
+| `Enter` / `Shift` + `Enter` | Send / new line |
 
-### Slash-Befehle
+### Slash commands
 
-Tippe `/` im Eingabefeld, um die Befehlspalette zu öffnen (mit unscharfer Suche).
+Type `/` in the input box to open the command palette (with fuzzy search).
 
-| Befehl | Wirkung |
+| Command | Effect |
 |---|---|
-| `/git` | Wechselt in die Git-Ansicht |
-| `/create_repo` | Erstellt ein GitHub-Repo aus dem aktuellen Projekt |
-| `/clear` | Leert den aktuellen Chat |
-| `/model <name>` | Wechselt das Modell (`opus`, `sonnet`, `haiku` oder eine volle Modell-ID) |
+| `/git` | Switch to the Git view |
+| `/create_repo` | Create a GitHub repo from the current project |
+| `/clear` | Clear the current chat |
+| `/model <name>` | Switch model (`opus`, `sonnet`, `haiku` or a full model ID) |
 
-Im CLI-Modus stehen zusätzlich alle Befehle der installierten `claude`-CLI zur Verfügung.
+In CLI mode, all commands of your installed `claude` CLI are available as well.
 
-## 🚀 Loslegen
+## 📦 Download
 
-### Voraussetzungen
+Grab the ready-made `katana-code-v0.1.0-windows-x64.exe` from [**Releases**](https://github.com/DavidLat1/katana-code/releases/latest). The file is unsigned, so Windows SmartScreen may show a warning ("More info" → "Run anyway").
 
-- Windows 10 oder 11
-- [Rust](https://rustup.rs) (aktuelle stabile Version)
-- Für den CLI-Modus: die [Claude CLI](https://docs.anthropic.com/en/docs/claude-code), eingeloggt über `/login`
-- Für den API-Modus: ein Anthropic-API-Key (wird in den Einstellungen hinterlegt)
-- Optional: [`git`](https://git-scm.com) und die [GitHub CLI `gh`](https://cli.github.com) für die Git-Funktionen
+## 🚀 Getting started
 
-### Bauen und starten
+### Requirements
+
+- Windows 10 or 11
+- [Rust](https://rustup.rs) (current stable) if you build from source
+- For CLI mode: the [Claude CLI](https://docs.anthropic.com/en/docs/claude-code), logged in via `/login`
+- For API mode: an Anthropic API key (entered in Settings)
+- Optional: [`git`](https://git-scm.com) and the [GitHub CLI `gh`](https://cli.github.com) for the Git features
+
+### Build and run
 
 ```powershell
 git clone https://github.com/DavidLat1/katana-code.git
@@ -80,7 +86,7 @@ cd katana-code
 cargo run --release
 ```
 
-Der erste Release-Build dauert einige Minuten, danach geht es schnell.
+The first release build takes a few minutes; after that it is fast.
 
 ### Tests
 
@@ -88,63 +94,73 @@ Der erste Release-Build dauert einige Minuten, danach geht es schnell.
 cargo test
 ```
 
-Die 30 Tests decken u. a. den SSE-Parser, den CLI-Stream-Parser, die Tool-Berechtigungen und Pfadgrenzen, die Git-Operationen (inklusive Push/Pull gegen ein lokales Remote) sowie Speichern und Laden von Sessions ab.
+The 31 tests cover the SSE parser, the CLI stream parser, tool permissions and path boundaries, Git operations (including push/pull against a local remote), and saving/loading sessions.
 
-## 🏗️ Architektur
+## 🏗️ Architecture
 
 ```
 src/
-├── main.rs            App-Schleife, Fenster, Shortcuts, Verdrahtung
-├── core.rs            Gemeinsamer Vertrag: UiEvent, BackendCmd, Block, SessionConfig
+├── main.rs            App loop, window, shortcuts, wiring
+├── core.rs            Shared contract: UiEvent, BackendCmd, Block, SessionConfig
 ├── backend/
-│   ├── cli.rs         claude-Subprozess, Stream-JSON-Parser, Permission-Brücke
-│   ├── api.rs         Anthropic-API mit SSE-Streaming, Agent-Loop, Prompt-Caching
-│   └── tools.rs       Lokale Tools mit Berechtigungs- und Pfadprüfung
+│   ├── cli.rs         claude subprocess, stream-JSON parser, permission bridge
+│   ├── api.rs         Anthropic API with SSE streaming, agent loop, prompt caching
+│   └── tools.rs       Local tools with permission and path checks
 ├── git/
-│   ├── ops.rs         Status, Diff, Commit, Branches, Stash, Push/Pull
-│   └── repo.rs        GitHub-Repo erstellen, Pull Requests (über gh)
+│   ├── ops.rs         Status, diff, commit, branches, stash, push/pull
+│   └── repo.rs        Create GitHub repos, pull requests (via gh)
 ├── store/
-│   ├── sessions.rs    Sessions speichern, laden, umbenennen, löschen, CLI-Import
-│   └── settings.rs    Einstellungen und API-Key-Ablage
+│   ├── sessions.rs    Save, load, rename, delete sessions, CLI import
+│   └── settings.rs    Settings and API key storage
 └── ui/
-    ├── titlebar.rs    macOS-Titelleiste
-    ├── sidebar.rs     Sessions nach Projekt gruppiert, Suche, Kontextmenü
-    ├── chat.rs        Markdown, Code-Blöcke, Tool-Karten, Berechtigungsdialog
-    ├── input.rs       Eingabe, Slash-Palette, Modell-/Backend-Auswahl
-    ├── git_panel.rs   Git-Ansicht
+    ├── titlebar.rs    macOS-style title bar
+    ├── sidebar.rs     Sessions grouped by project, search, context menu
+    ├── chat.rs        Markdown, code blocks, tool cards, permission dialog
+    ├── input.rs       Input, slash palette, model/backend picker
+    ├── git_panel.rs   Git view
     ├── settings_view.rs
-    └── theme.rs       Paletten, Fonts, Widgets
+    └── theme.rs       Palettes, fonts, widgets
 ```
 
-**Technik:** Rust (Edition 2024), [egui/eframe](https://github.com/emilk/egui) für die Oberfläche, `wgpu` mit DX12 als Renderer, `tokio` und `reqwest` für Streaming und Prozesse, `egui_commonmark` für Markdown, `keyring` für den Schlüsselbund.
+**Stack:** Rust (edition 2024), [egui/eframe](https://github.com/emilk/egui) for the UI, `wgpu` with DX12 as renderer, `tokio` and `reqwest` for streaming and processes, `egui_commonmark` for Markdown, `keyring` for the credential store.
 
-**Design-Prinzipien**
+**Design principles**
 
-- **Ein Vertrag, zwei Backends:** UI und Backends sprechen nur über `UiEvent` und `BackendCmd`. Ein neues Backend lässt sich ohne UI-Änderung ergänzen.
-- **UI-Thread bleibt frei:** Backends, Git und Dateizugriffe laufen in Threads bzw. auf der Tokio-Runtime und melden sich über Kanäle zurück. Neu gezeichnet wird nur, wenn etwas passiert.
-- **Atomares Speichern:** Sessions und Einstellungen werden über eine temporäre Datei und Umbenennen geschrieben, damit nach einem Absturz nichts halb geschrieben ist.
+- **One contract, two backends:** UI and backends only talk through `UiEvent` and `BackendCmd`. A new backend can be added without touching the UI.
+- **The UI thread stays free:** Backends, Git and file access run in threads or on the Tokio runtime and report back over channels. The UI only repaints when something happens.
+- **Atomic saves:** Sessions and settings are written to a temp file and renamed, so a crash never leaves half-written data.
 
-## 💾 Wo liegen meine Daten?
+## 💾 Where is my data?
 
-Alles liegt unter `%APPDATA%\KatanaCode` (überschreibbar mit der Umgebungsvariable `KATANA_DATA_DIR`): `settings.json` und die gespeicherten Sessions. Der API-Key liegt separat in der Windows-Anmeldeinformationsverwaltung.
+Everything lives under `%APPDATA%\KatanaCode` (override with the `KATANA_DATA_DIR` environment variable): `settings.json` and the saved sessions. The API key is stored separately in the Windows Credential Manager.
 
-## 🩺 Fehlerbehebung
+## 🔒 Security
 
-**Die App stürzt beim Start ab (`0xc0000005`)?** Auf manchen Systemen crasht der Vulkan-Treiber. Katana Code nutzt deshalb standardmäßig DX12 mit GL als Fallback. Mit `WGPU_BACKEND=dx12`, `vulkan` oder `gl` lässt sich das Backend bei Bedarf selbst festlegen.
+- Katana Code **never reads or transmits your Claude login**. In CLI mode the app only checks that `~/.claude/.credentials.json` exists; sign-in is handled by the `claude` CLI itself.
+- The API key is stored only in the Windows Credential Manager (no plaintext fallback).
+- The agent tools (`Read`, `Glob`, `Grep`, `Edit`, `Write`) refuse access to credential locations (Claude login, `.ssh`, `.aws`, `gh` token, app data), regardless of permission mode.
+- New GitHub repos are created as **private** by default.
+- Note: in "Bypass" mode, and for any Bash command you approve, the agent can do anything your Windows user can. Only use Bypass in projects you trust.
+
+Found a vulnerability? Please report it as an [issue](https://github.com/DavidLat1/katana-code/issues).
+
+## 🩺 Troubleshooting
+
+**The app crashes on startup (`0xc0000005`)?** On some systems the Vulkan driver crashes. Katana Code therefore uses DX12 by default, with GL as a fallback. You can force a backend with `WGPU_BACKEND=dx12`, `vulkan` or `gl`.
 
 ## 🗺️ Roadmap
 
-- [ ] Pull Requests in der Git-Ansicht (Funktionen sind vorhanden, die Oberfläche fehlt noch)
-- [ ] Datei-Baum und Diff-Ansicht direkt im Chat
-- [ ] Konfigurierbare Tastenkürzel
-- [ ] Unterstützung für macOS und Linux
+- [ ] Pull requests in the Git view (the functions exist, the UI is still missing)
+- [ ] File tree and diff view directly in the chat
+- [ ] Configurable keyboard shortcuts
+- [ ] macOS and Linux support
 
-## 🤝 Mitmachen
+## 🤝 Contributing
 
-Issues und Pull Requests sind willkommen. Bitte vor einem PR `cargo test` ausführen.
+Issues and pull requests are welcome. Please run `cargo test` before opening a PR.
 
 ---
 
 <div align="center">
-Gebaut mit Rust 🦀 und Claude.
+Built with Rust 🦀 and Claude.
 </div>

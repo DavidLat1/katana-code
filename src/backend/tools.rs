@@ -100,25 +100,53 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// Loest Pfad relativ zu cwd auf, normalisiert und prueft (bei restrict) die Zugehoerigkeit zu cwd (inkl. Symlinks).
+/// Normalized comparison key: canonical if possible, no \\?\ prefix, lowercase, forward slashes.
+fn path_key(p: &Path) -> String {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    c.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/").to_lowercase()
+}
+
+/// Locations that hold credentials. Never readable or searchable by agent tools, regardless of permission mode.
+fn sensitive_roots() -> &'static Vec<String> {
+    static R: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        let mut v: Vec<PathBuf> = vec![crate::store::settings::base_dir(), crate::store::settings::claude_home().join(".credentials.json")];
+        if let Some(h) = dirs::home_dir() {
+            for s in [".ssh", ".aws", ".azure", ".gnupg", ".git-credentials", ".netrc", ".npmrc", ".docker/config.json", ".config/gh", ".config/gcloud"] { v.push(h.join(s)); }
+        }
+        if let Some(a) = dirs::config_dir() { v.push(a.join("GitHub CLI")); }
+        v.iter().map(|p| path_key(p)).collect()
+    })
+}
+
+pub fn is_sensitive(p: &Path) -> bool {
+    let k = path_key(p);
+    sensitive_roots().iter().any(|r| k == *r || k.starts_with(&format!("{r}/")))
+}
+
+/// Resolves a path relative to cwd, normalizes it, enforces the project boundary (if restrict, incl. symlinks)
+/// and always refuses credential locations.
 pub fn resolve(ctx: &ToolCtx, p: &str) -> Result<PathBuf, String> {
     if p.trim().is_empty() { return Err("Pfad fehlt".into()); }
     let pb = PathBuf::from(p);
     let full = normalize(&if pb.is_absolute() { pb } else { ctx.cwd.join(pb) });
+    // canonicalize the deepest existing ancestor
+    let mut existing = full.clone();
+    let mut rest: Vec<std::ffi::OsString> = vec![];
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(n) => rest.push(n.to_os_string()),
+            None => break,
+        }
+        if !existing.pop() { break; }
+    }
+    let mut canon = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for r in rest.into_iter().rev() { canon.push(r); }
+    if is_sensitive(&canon) || is_sensitive(&full) {
+        return Err(format!("Zugriff verweigert (Zugangsdaten): {}", full.display()));
+    }
     if ctx.restrict {
         let root = std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| normalize(&ctx.cwd));
-        // tiefsten existierenden Vorfahren kanonisieren
-        let mut existing = full.clone();
-        let mut rest: Vec<std::ffi::OsString> = vec![];
-        while !existing.exists() {
-            match existing.file_name() {
-                Some(n) => rest.push(n.to_os_string()),
-                None => break,
-            }
-            if !existing.pop() { break; }
-        }
-        let mut canon = std::fs::canonicalize(&existing).unwrap_or(existing);
-        for r in rest.into_iter().rev() { canon.push(r); }
         if !canon.starts_with(&root) {
             return Err(format!("Pfad liegt ausserhalb des Projektordners: {}", full.display()));
         }
@@ -319,12 +347,13 @@ pub fn glob_match(pattern: &str, rel: &str) -> bool {
 fn walk_files(root: &Path, cap: usize) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut stack = vec![root.to_path_buf()];
-    if root.is_file() { return stack; }
+    if root.is_file() { return if is_sensitive(root) { vec![] } else { stack }; }
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let Ok(ft) = e.file_type() else { continue };
             let path = e.path();
+            if is_sensitive(&path) { continue; }
             if ft.is_dir() {
                 let name = e.file_name();
                 if !SKIP_DIRS.iter().any(|s| name == *s) { stack.push(path); }
@@ -489,6 +518,17 @@ mod tests {
     }
 
     #[test]
+    fn credentials_are_blocked_even_unrestricted() {
+        let ctx = ToolCtx { cwd: std::env::temp_dir(), restrict: false };
+        let home = dirs::home_dir().unwrap();
+        for p in [".claude/.credentials.json", ".ssh/id_rsa", ".git-credentials", ".netrc"] {
+            assert!(resolve(&ctx, &home.join(p).to_string_lossy()).is_err(), "{p}");
+        }
+        assert!(resolve(&ctx, &crate::store::settings::base_dir().join("apikey.txt").to_string_lossy()).is_err());
+        assert!(resolve(&ctx, "ok.txt").is_ok());
+    }
+
+    #[test]
     fn permissions() {
         assert_eq!(decision("Bash", &PermissionMode::Default), Decision::Ask);
         assert_eq!(decision("Edit", &PermissionMode::AcceptEdits), Decision::Allow);
@@ -499,3 +539,4 @@ mod tests {
 }
 
 // change 001 - Tools Bash Read Write Edit Glob Grep WebFetch TodoWrite mit Permission-Entscheidung und Pfad-Begrenzung
+// change 002 - Security: Zugangsdaten-Pfade (Claude Login, SSH, gh, App-Daten) fuer alle Tools gesperrt - auch Glob und Grep

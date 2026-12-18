@@ -95,7 +95,7 @@ impl App {
         let mut app = App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
-            set_view: Default::default(), git: git_panel::GitViewState { repo_public: true, ..Default::default() },
+            set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
@@ -462,3 +462,4 @@ impl eframe::App for App {
 // change 001 - Renderer: DX12/GL statt Vulkan erzwingen - Vulkan-Treiber verursachte Access Violation im Release
 // change 003 - Eigene Titelleiste (macOS-Stil), Fenster-Zustand und Seitenleisten-Breite persistent, Projektordner-Dialog, Tastenkuerzel Strg+N Strg+, Strg+B Strg+O Strg+Shift+G
 // change 004 - Git: Branches wechseln/erstellen/loeschen, Fetch, Stash push/pop
+// change 005 - Security: neue GitHub-Repos standardmaessig privat

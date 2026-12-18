@@ -404,11 +404,20 @@ pub fn branches(cwd: &Path) -> Result<Vec<Branch>> {
     Ok(v)
 }
 
+fn check_ref(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) || name.contains("..") {
+        bail!("Invalid branch name: {name}");
+    }
+    Ok(())
+}
+
 pub fn checkout(cwd: &Path, name: &str) -> Result<()> {
+    check_ref(name)?;
     git(cwd, &["checkout", name]).map(|_| ())
 }
 
 pub fn create_branch(cwd: &Path, name: &str, checkout_new: bool) -> Result<()> {
+    check_ref(name)?;
     if checkout_new {
         git(cwd, &["checkout", "-b", name]).map(|_| ())
     } else {
@@ -417,6 +426,7 @@ pub fn create_branch(cwd: &Path, name: &str, checkout_new: bool) -> Result<()> {
 }
 
 pub fn delete_branch(cwd: &Path, name: &str, force: bool) -> Result<()> {
+    check_ref(name)?;
     git(cwd, &["branch", if force { "-D" } else { "-d" }, name]).map(|_| ())
 }
 
@@ -691,3 +701,4 @@ mod tests {
 }
 
 // change 001 - ops.rs: Git-Operationen via git-CLI (status, diff, stage, commit, log, branches, push/pull/fetch, stash, remotes, Commit-Kontext) inkl. Tests
+// change 002 - Security: Branch-Namen validieren (keine Option-Injection)
