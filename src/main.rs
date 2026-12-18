@@ -19,9 +19,22 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([s.window_width.max(900.0), s.window_height.max(600.0)])
             .with_title("Katana Code"),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     eframe::run_native("Katana Code", opts, Box::new(|cc| Ok(Box::new(App::new(cc, s)))))
+}
+
+/// Vulkan-Treiber auf manchen Windows-Systemen crasht (0xc0000005): DX12 bevorzugen, GL als Fallback.
+/// Per Umgebungsvariable `WGPU_BACKEND` weiterhin überschreibbar.
+fn wgpu_options() -> eframe::WgpuConfiguration {
+    let mut cfg = eframe::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut cfg.wgpu_setup {
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            c.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
+        }
+    }
+    cfg
 }
 
 /// Eine geöffnete Session samt (optional) laufendem Backend.
@@ -361,3 +374,4 @@ impl eframe::App for App {
 
 // change 001 - Grundgeruest: eframe 0.38 Trait-Methode ui statt update
 // change 002 - Hauptanwendung: Sessions, Backends, Git, Einstellungen verdrahtet
+// change 001 - Renderer: DX12/GL statt Vulkan erzwingen - Vulkan-Treiber verursachte Access Violation im Release
