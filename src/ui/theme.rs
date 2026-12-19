@@ -210,11 +210,6 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     )
 }
 
-/// Kleiner flacher Button (ohne Rahmen).
-pub fn flat_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
-    ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
-}
-
 /// Karten-Frame mit Rahmen und Rundung.
 pub fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
@@ -242,3 +237,4 @@ pub fn snapped_pad(ui: &egui::Ui, pad: f32) -> f32 {
 // change 004 - Schiebereglerspur sichtbar und mit Akzentfarbe gefuellt
 // change 005 - snap und snapped_pad - zentrierte Spalten auf ganze Pixel
 // change 006 - Halbfett statt Fett, echte Kursivschnitte fuer den Chat
+// change 007 - ungenutzten flat_button entfernt

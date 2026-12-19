@@ -3,7 +3,7 @@ use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal, Pencil, Paperclip, Retry, File, Globe, Bot, ChevronRight }
+pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal, Pencil, Paperclip, Retry, File, Globe, Bot, ChevronRight, Wrap }
 
 pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
     let s = size / 16.0; // design grid: 16x16
@@ -102,6 +102,12 @@ pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
             p.circle_filled(at(6.0, 9.0), 1.1 * s, col);
             p.circle_filled(at(10.0, 9.0), 1.1 * s, col);
         }
+        Icon::Wrap => {
+            p.line_segment([at(2.5, 4.0), at(13.5, 4.0)], st);
+            p.add(Shape::line(vec![at(2.5, 8.0), at(11.5, 8.0), at(13.5, 9.5), at(11.5, 12.0), at(8.0, 12.0)], st));
+            p.add(Shape::line(vec![at(9.5, 10.5), at(8.0, 12.0), at(9.5, 13.5)], st));
+            p.line_segment([at(2.5, 12.0), at(5.5, 12.0)], st);
+        }
         Icon::ChevronRight => {
             p.add(Shape::line(vec![at(6.0, 4.0), at(10.0, 8.0), at(6.0, 12.0)], st));
         }
@@ -139,3 +145,4 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, tip: &str) -> egui::Resp
 // change 002 - ArrowDown
 // change 003 - Icons Stift, Bueroklammer, Erneut
 // change 004 - Icons Datei, Globus, Bot und Pfeil rechts fuer Tool-Karten
+// change 005 - Icon Zeilenumbruch fuer Codebloecke

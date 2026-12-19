@@ -3,6 +3,7 @@
 //! Tabellen, Codeblöcke mit Syntax-Highlighting, Trennlinien, Links (auch nackte URLs),
 //! **fett**, *kursiv*, ***fett-kursiv***, ~~durchgestrichen~~ und `Inline-Code`.
 use super::i18n::t as tr;
+use super::icons::{self, Icon};
 use super::theme::{self, Palette};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId, RichText, Sense, Stroke, WidgetText};
@@ -387,6 +388,19 @@ fn gap(prev: Option<&Node>, cur: &Node, size: f32) -> f32 {
     }
 }
 
+/// Kleiner Knopf in der Kopfzeile eines Codeblocks: Icon und Text, Hintergrund beim Überfahren.
+fn head_button(ui: &mut egui::Ui, icon: Icon, label: &str, p: &Palette) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), p.dim);
+    let size = egui::vec2(g.size().x + 28.0, 24.0);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hov = resp.hovered();
+    if hov { ui.painter().rect_filled(r, 6, p.card_hover); }
+    let col = if hov { p.text } else { p.dim };
+    icons::paint(ui.painter(), icon, egui::pos2(r.min.x + 12.0, r.center().y), 12.0, col);
+    ui.painter().text(egui::pos2(r.min.x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(12.0), col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette, id_salt: usize) {
     let size = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(15.0, |f| f.size);
     for (n, node) in nodes.iter().enumerate() {
@@ -417,24 +431,42 @@ pub fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette, id_salt: usi
             }
             Node::Rule => { ui.separator(); }
             Node::Code { lang, text, job } => {
-                egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                let wrap_id = egui::Id::unique(("kt_code_wrap", id_salt, n));
+                let wrap: bool = ui.data(|d| d.get_temp(wrap_id)).unwrap_or(false);
+                egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(if lang.is_empty() { "text" } else { lang.as_str() }).small().color(p.dim));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let id = ui.scope_id().with(("copied", id_salt, n));
-                            let copied_at: Option<f64> = ui.data(|d| d.get_temp(id));
-                            let now = ui.input(|i| i.time);
-                            let recently = copied_at.is_some_and(|t| now - t < 1.5);
-                            let label = if recently { tr("✓ Kopiert", "✓ Copied") } else { tr("Kopieren", "Copy") };
-                            if theme::flat_button(ui, RichText::new(label).small().color(p.dim)).clicked() {
-                                ui.ctx().copy_text(text.clone());
-                                ui.data_mut(|d| d.insert_temp(id, now));
-                            }
-                            if recently { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    // Kopfzeile: Sprache links, Umbruch und Kopieren rechts
+                    egui::Frame::new().fill(p.code_bg.lerp_to_gamma(p.card, 0.55)).corner_radius(egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 })
+                        .inner_margin(egui::Margin { left: 12, right: 6, top: 3, bottom: 3 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if lang.is_empty() { "text" } else { lang.as_str() }).size(12.0).color(p.dim));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let id = egui::Id::unique(("kt_copied", id_salt, n));
+                                let copied_at: Option<f64> = ui.data(|d| d.get_temp(id));
+                                let now = ui.input(|i| i.time);
+                                let recently = copied_at.is_some_and(|t| now - t < 2.0);
+                                let (icon, label) = if recently { (Icon::Check, tr("Kopiert", "Copied")) } else { (Icon::Copy, tr("Kopieren", "Copy")) };
+                                if head_button(ui, icon, label, p).clicked() {
+                                    ui.ctx().copy_text(text.clone());
+                                    ui.data_mut(|d| d.insert_temp(id, now));
+                                }
+                                if recently { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
+                                let wl = if wrap { tr("Kein Umbruch", "No wrap") } else { tr("Umbruch", "Wrap") };
+                                if head_button(ui, Icon::Wrap, wl, p).on_hover_text(tr("Lange Zeilen umbrechen", "Wrap long lines")).clicked() {
+                                    ui.data_mut(|d| d.insert_temp(wrap_id, !wrap));
+                                }
+                            });
                         });
                     });
-                    if text.len() > 60_000 || text.lines().count() > 600 {
+                    ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().max.y, Stroke::new(1.0, p.border));
+                    egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if wrap {
+                        ui.add(egui::Label::new(WidgetText::LayoutJob(job.clone())).wrap());
+                    } else if text.len() > 60_000 || text.lines().count() > 600 {
                         let cut: String = text.lines().take(600).collect::<Vec<_>>().join("\n");
                         let cut: String = cut.chars().take(60_000).collect();
                         ui.add(egui::Label::new(RichText::new(cut).monospace()).wrap());
@@ -444,6 +476,7 @@ pub fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette, id_salt: usi
                             ui.add(egui::Label::new(WidgetText::LayoutJob(job.clone())).extend());
                         });
                     }
+                    });
                 });
             }
             Node::Table { align, rows } => {
@@ -688,3 +721,4 @@ mod sample {
 // change 002 - Feinschliff: haengende Einrueckung fuer Listen, Abstaende je Blocktyp, ruhiger Inline-Code mit Innenabstand, echte Kursivschnitte, Zeilenabstand 1.5
 // change 003 - Hilfstest gen_sample_session legt eine Beispiel-Session fuer Screenshots an
 // change 004 - Beispiel-Session mit Denkblock und Tool-Aufrufen
+// change 005 - Codebloecke mit eigener Kopfzeile, Kopieren mit Haken fuer 2 s und umschaltbarem Zeilenumbruch
