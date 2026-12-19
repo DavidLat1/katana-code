@@ -10,7 +10,7 @@ use egui::{pos2, vec2, Align2, FontId, Key, Modifiers, RichText, Sense, Stroke};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const MODELS: &[&str] = &["opus", "sonnet", "haiku", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+
 const SKIP: &[&str] = &[".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".idea", "dist", "build", ".next", "graphify-out"];
 
 #[derive(Default)]
@@ -23,15 +23,145 @@ pub struct InputState {
     pub focus_next: bool,
     dismissed: Option<String>,
     files: Arc<Mutex<FileIndex>>,
+    /// Suchtext im Modell-Menü.
+    model_search: String,
+    /// Menüs programmatisch öffnen (Tastenkürzel, /model, /permissions).
+    pub open_model: bool,
+    pub open_mode: bool,
 }
 
 pub enum InputAction {
     Send(String),
     Stop,
-    OpenModel,
-    OpenPermissions,
     OpenContext,
     SetBackend(BackendKind),
+    SetModel(String),
+    SetEffort(Option<String>),
+    SetMode(PermissionMode),
+    /// Datei über den Dialog anhängen.
+    AttachFile,
+    /// Ordner zur Session hinzufügen (--add-dir).
+    AddDir,
+}
+
+/// Farbe des Modus-Chips (wie in Claude Code: neutral, grün, blau, violett, rot).
+pub fn mode_color(p: &theme::Palette, m: &PermissionMode) -> egui::Color32 {
+    match m {
+        PermissionMode::Default => p.dim,
+        PermissionMode::AcceptEdits => p.green,
+        PermissionMode::Plan => egui::Color32::from_rgb(0x5B, 0x9B, 0xE6),
+        PermissionMode::Auto => egui::Color32::from_rgb(0xA7, 0x8B, 0xFA),
+        PermissionMode::BypassPermissions => p.red,
+        PermissionMode::DontAsk => p.yellow,
+    }
+}
+
+/// Chip mit farbigem Text (Modus).
+fn colored_chip(ui: &mut egui::Ui, label: &str, col: egui::Color32, tip: &str) -> egui::Response {
+    let p = theme::pal_ui(ui);
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), col);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 26.0), Sense::click());
+    if r.hovered() { ui.painter().rect_filled(rect, 7, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    ui.painter().galley(pos2(rect.min.x + 9.0, rect.center().y - g.size().y / 2.0), g, col);
+    icons::paint(ui.painter(), Icon::ChevronDown, pos2(rect.max.x - 12.0, rect.center().y), 10.0, col);
+    r.on_hover_text(tip)
+}
+
+/// Menüzeile: Titel, Beschreibung, Häkchen. Gibt true bei Klick zurück.
+fn menu_entry(ui: &mut egui::Ui, title: &str, sub: &str, selected: bool, title_col: Option<egui::Color32>, enabled: bool) -> bool {
+    let p = theme::pal_ui(ui);
+    let h = if sub.is_empty() { 28.0 } else { 40.0 };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), if enabled { Sense::click() } else { Sense::hover() });
+    if r.hovered() && enabled { ui.painter().rect_filled(rect, 7, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let tc = if !enabled { p.dim.gamma_multiply(0.6) } else { title_col.unwrap_or(p.text) };
+    let ty = if sub.is_empty() { rect.center().y } else { rect.min.y + 13.0 };
+    ui.painter().text(pos2(rect.min.x + 10.0, ty), Align2::LEFT_CENTER, title, FontId::proportional(13.5), tc);
+    if !sub.is_empty() {
+        let max = ((rect.width() - 40.0) / 6.2).max(10.0) as usize;
+        let s: String = if sub.chars().count() > max { sub.chars().take(max - 1).collect::<String>() + "…" } else { sub.to_string() };
+        ui.painter().text(pos2(rect.min.x + 10.0, rect.min.y + 29.0), Align2::LEFT_CENTER, s, FontId::proportional(11.5), p.dim);
+    }
+    if selected { icons::paint(ui.painter(), Icon::Check, pos2(rect.max.x - 14.0, rect.center().y), 13.0, p.accent); }
+    r.clicked() && enabled
+}
+
+/// Modell-Menü (Strg+Shift+I): Suche, Modelle mit Beschreibung, weitere Modelle, Denkaufwand, Verbindung.
+fn model_menu(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo, actions: &mut Vec<InputAction>) {
+    let p = theme::pal_ui(ui);
+    ui.set_min_width(300.0);
+    let sr = ui.add(egui::TextEdit::singleline(&mut st.model_search).hint_text(t("Modell suchen …", "Search models …")).desired_width(f32::INFINITY));
+    if st.model_search.is_empty() && !sr.has_focus() { sr.request_focus(); }
+    ui.add_space(4.0);
+    let q = st.model_search.to_lowercase();
+    let entries = model_entries(info.models);
+    let cur = if info.model.is_empty() { "default" } else { info.model };
+    let matches = |e: &(String, String, String, bool)| q.is_empty() || e.0.to_lowercase().contains(&q) || e.1.to_lowercase().contains(&q) || e.2.to_lowercase().contains(&q);
+    let mut close = false;
+    for e in entries.iter().filter(|e| !e.3 && matches(e)) {
+        if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
+    }
+    let more: Vec<&(String, String, String, bool)> = entries.iter().filter(|e| e.3 && matches(e)).collect();
+    if !more.is_empty() {
+        let show_more = !q.is_empty();
+        egui::CollapsingHeader::new(RichText::new(t("Weitere Modelle", "More models")).size(12.0).color(p.dim)).default_open(show_more).show(ui, |ui| {
+            for e in more {
+                if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
+            }
+        });
+    }
+    ui.separator();
+    ui.label(RichText::new(t("Denkaufwand  (Strg+Shift+E)", "Effort  (Ctrl+Shift+E)")).size(11.5).color(p.dim));
+    let levels: Vec<String> = info.models.iter().find(|m| m.value == cur || m.resolved == cur).map(|m| m.effort_levels.clone()).filter(|l| !l.is_empty())
+        .unwrap_or_else(|| EFFORTS.iter().map(|e| e.0.to_string()).collect());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui.selectable_label(info.effort.is_none(), t("Standard", "Default")).clicked() { actions.push(InputAction::SetEffort(None)); close = true; }
+        for l in &levels {
+            if ui.selectable_label(info.effort == Some(l.as_str()), effort_label(Some(l))).clicked() { actions.push(InputAction::SetEffort(Some(l.clone()))); close = true; }
+        }
+    });
+    ui.separator();
+    ui.label(RichText::new(t("Verbindung", "Connection")).size(11.5).color(p.dim));
+    ui.horizontal(|ui| {
+        for b in [BackendKind::Cli, BackendKind::Api] {
+            if ui.selectable_label(*info.backend == b, backend_label(&b)).clicked() { actions.push(InputAction::SetBackend(b)); close = true; }
+        }
+    });
+    if close { st.model_search.clear(); ui.close(); }
+}
+
+/// Modus-Menü (Strg+Shift+M, Ziffern 1–5 wählen).
+fn mode_menu(ui: &mut egui::Ui, info: &InputInfo, actions: &mut Vec<InputAction>) {
+    let p = theme::pal_ui(ui);
+    ui.set_min_width(320.0);
+    let mut modes: Vec<PermissionMode> = super::settings_view::PERM_MODES.to_vec();
+    if *info.perm == PermissionMode::DontAsk { modes.push(PermissionMode::DontAsk); }
+    let api = *info.backend == BackendKind::Api;
+    let mut picked = None;
+    // Ziffern wählen direkt
+    ui.input_mut(|i| {
+        for (n, k) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6].iter().enumerate() {
+            if n < modes.len() && i.consume_key(Modifiers::NONE, *k) { picked = Some(modes[n].clone()); }
+        }
+    });
+    for (n, m) in modes.iter().enumerate() {
+        let title = format!("{}  {} {}", n + 1, super::settings_view::perm_icon(m), perm_label(m));
+        let mut sub = super::settings_view::perm_desc(m).to_string();
+        let enabled = !(api && *m == PermissionMode::DontAsk);
+        if *m == PermissionMode::BypassPermissions { sub = format!("⚠ {sub}"); }
+        if api && *m == PermissionMode::Auto { sub = t("API: Edits automatisch, Befehle mit Rückfrage", "API: edits automatic, commands ask").into(); }
+        if menu_entry(ui, &title, &sub, info.perm == m, Some(mode_color(p, m)), enabled) { picked = Some(m.clone()); }
+    }
+    ui.separator();
+    ui.label(RichText::new(t("Shift+Tab wechselt Manuell → Edits → Plan → Auto", "Shift+Tab cycles Manual → Edits → Plan → Auto")).size(11.0).color(p.dim));
+    if let Some(m) = picked { actions.push(InputAction::SetMode(m)); ui.close(); }
+}
+
+pub fn model_display_info(info: &InputInfo) -> String {
+    let m = if info.model.is_empty() || info.model == "default" { "default" } else { info.model };
+    let base = model_display(m, info.models);
+    // bei "Standard" das tatsächliche Modell zeigen
+    if m == "default" && !info.actual_model.is_empty() { format!("{} · {}", base, model_display(info.actual_model, info.models)) } else { base }
 }
 
 pub struct InputInfo<'a> {
@@ -325,14 +455,34 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if chip(ui, &model_label(info.model), t("Modell wählen (/model)", "Choose model (/model)")).clicked() { actions.push(InputAction::OpenModel); }
-            if !info.chat_only && chip(ui, perm_label(info.perm), t("Berechtigungen (/permissions)", "Permissions (/permissions)")).clicked() { actions.push(InputAction::OpenPermissions); }
-            let br = chip(ui, backend_label(info.backend), t("Verbindung: Abo über Claude CLI oder API-Key", "Connection: plan via Claude CLI or API key"));
-            egui::Popup::menu(&br).show(|ui| {
-                for b in [BackendKind::Cli, BackendKind::Api] {
-                    if ui.selectable_label(*info.backend == b, backend_label(&b)).clicked() { actions.push(InputAction::SetBackend(b)); ui.close(); }
+            // „+“-Menü: Anhänge, Slash-Befehle, Modus, Ordner
+            let plus = icons::button(ui, Icon::Plus, 26.0, t("Hinzufügen …", "Add …"));
+            egui::Popup::menu(&plus).width(240.0).show(|ui| {
+                if ui.button(t("📎  Datei oder Bild anhängen …", "📎  Attach file or image …")).clicked() { actions.push(InputAction::AttachFile); ui.close(); }
+                if !info.chat_only && ui.button(t("📁  Ordner hinzufügen …", "📁  Add folder …")).clicked() { actions.push(InputAction::AddDir); ui.close(); }
+                if ui.button(t("/  Slash-Befehle", "/  Slash commands")).clicked() { st.text = "/".into(); st.focus_next = true; ui.close(); }
+                if !info.chat_only {
+                    ui.separator();
+                    ui.label(RichText::new(t("Modus", "Mode")).size(11.5).color(p.dim));
+                    for m in super::settings_view::PERM_MODES {
+                        let label = format!("{} {}", super::settings_view::perm_icon(&m), perm_label(&m));
+                        if ui.selectable_label(*info.perm == m, RichText::new(label).color(mode_color(p, &m))).clicked() { actions.push(InputAction::SetMode(m)); ui.close(); }
+                    }
                 }
             });
+            // Modell-Chip mit Popup
+            let mr = chip(ui, &model_display_info(info), t("Modell, Denkaufwand und Verbindung (Strg+Shift+I)", "Model, effort and connection (Ctrl+Shift+I)"));
+            let model_popup = egui::Popup::menu(&mr).width(320.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            if st.open_model { egui::Popup::open_id(ui.ctx(), model_popup.get_id()); st.open_model = false; }
+            model_popup.show(|ui| model_menu(ui, st, info, &mut actions));
+            // Modus-Chip mit Popup (im Chat-Modus ausgeblendet)
+            if !info.chat_only {
+                let label = format!("{} {}", super::settings_view::perm_icon(info.perm), perm_label(info.perm)).trim().to_string();
+                let pr = colored_chip(ui, &label, mode_color(p, info.perm), t("Modus (Strg+Shift+M, Shift+Tab wechselt)", "Mode (Ctrl+Shift+M, Shift+Tab cycles)"));
+                let mode_popup = egui::Popup::menu(&pr).width(340.0);
+                if st.open_mode { egui::Popup::open_id(ui.ctx(), mode_popup.get_id()); st.open_mode = false; }
+                mode_popup.show(|ui| mode_menu(ui, info, &mut actions));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (rect, r) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
                 let empty = st.text.trim().is_empty();
@@ -365,7 +515,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
     });
     ui.add_space(4.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(t("Enter senden · Shift+Enter neue Zeile · / Befehle · @ Dateien", "Enter send · Shift+Enter new line · / commands · @ files")).size(11.0).color(p.dim));
+        if !info.chat_only && *info.perm != PermissionMode::Default {
+            let on = if crate::ui::i18n::en() { "on" } else { "an" };
+            let txt = format!("{} {} {on}  ({})", super::settings_view::perm_icon(info.perm), perm_label(info.perm), t("Shift+Tab zum Wechseln", "Shift+Tab to cycle"));
+            ui.label(RichText::new(txt).size(11.0).color(mode_color(p, info.perm)));
+        } else {
+            ui.label(RichText::new(t("Enter senden · Shift+Enter neue Zeile · / Befehle · @ Dateien", "Enter send · Shift+Enter new line · / commands · @ files")).size(11.0).color(p.dim));
+        }
     });
 
     // Slash-Befehle (z. B. /usage) gehen auch bei erreichtem Limit
@@ -412,3 +568,4 @@ mod walk_tests {
     }
 }
 // change 003 - Limit-Banner ueber dem Composer, Senden bei erreichtem Limit gesperrt, Nutzungsring, Kontextfenster je Modell
+// change 004 - Modell-Popup mit Suche, weiteren Modellen, Denkaufwand und Verbindung - Modus-Popup farbig mit Ziffernwahl - Plus-Menue - Modus-Hinweis unter dem Composer

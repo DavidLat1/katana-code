@@ -130,15 +130,25 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                     });
                 });
                 ui.separator();
-                row(ui, t("Modell", "Model"), "", |ui| {
-                    egui::ComboBox::from_id_salt("set_model").selected_text(s.default_model.clone()).show_ui(ui, |ui| {
-                        for m in input::MODELS {
-                            if ui.selectable_label(s.default_model == *m, *m).clicked() { s.default_model = m.to_string(); a.push(SettingsAction::Changed); }
+                row(ui, t("Modell", "Model"), t("Standard für neue Sessions", "Default for new sessions"), |ui| {
+                    let entries = input::model_entries(&s.models_cache);
+                    egui::ComboBox::from_id_salt("set_model").selected_text(input::model_display(&s.default_model, &s.models_cache)).show_ui(ui, |ui| {
+                        for (v, name, desc, _) in &entries {
+                            if ui.selectable_label(s.default_model == *v, name.as_str()).on_hover_text(desc.as_str()).clicked() { s.default_model = v.clone(); a.push(SettingsAction::Changed); }
                         }
                     });
                 });
                 ui.separator();
-                row(ui, t("Berechtigungen", "Permissions"), t("Was Claude ohne Rückfrage darf", "What Claude may do without asking"), |ui| {
+                row(ui, t("Denkaufwand", "Effort"), t("Standard für neue Sessions (Strg+Shift+E)", "Default for new sessions (Ctrl+Shift+E)"), |ui| {
+                    egui::ComboBox::from_id_salt("set_effort").selected_text(input::effort_label(s.default_effort.as_deref())).show_ui(ui, |ui| {
+                        if ui.selectable_label(s.default_effort.is_none(), input::effort_label(None)).clicked() { s.default_effort = None; a.push(SettingsAction::Changed); }
+                        for (v, _, _) in input::EFFORTS {
+                            if ui.selectable_label(s.default_effort.as_deref() == Some(*v), input::effort_label(Some(v))).clicked() { s.default_effort = Some(v.to_string()); a.push(SettingsAction::Changed); }
+                        }
+                    });
+                });
+                ui.separator();
+                row(ui, t("Modus", "Mode"), t("Was Claude ohne Rückfrage darf", "What Claude may do without asking"), |ui| {
                     egui::ComboBox::from_id_salt("set_perm").selected_text(perm_label(&s.default_permission_mode)).show_ui(ui, |ui| {
                         for m in PERM_MODES {
                             if ui.selectable_label(s.default_permission_mode == m, perm_label(&m)).clicked() { s.default_permission_mode = m; a.push(SettingsAction::Changed); }
@@ -223,3 +233,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 002 - Komplett neu: Karten-Layout, Sprache Deutsch/Englisch, Standard-Verbindung, Modell, Berechtigungen, Tastenkuerzel, Ueber
 // change 003 - Spalte auf ganze Pixel
 // change 004 - Modi Manuell Edits Plan Auto Ohne-Rueckfrage mit Beschreibung und Symbol, Karte Nutzung mit Limit-Balken
+// change 005 - Modell-Auswahl mit Anzeigenamen aus der CLI, Standard-Denkaufwand

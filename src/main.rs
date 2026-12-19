@@ -474,8 +474,12 @@ impl App {
                 self.toasts.info(&ctx, t("Verlauf geleert – neuer Kontext", "History cleared – fresh context"));
             }
             "/new" => self.new_session(),
-            "/model" => if args.is_empty() { self.modal = Some(Modal::Model) } else { self.set_model(idx, args.to_string()) },
-            "/permissions" => self.modal = Some(Modal::Permissions),
+            "/model" => if args.is_empty() { self.input.open_model = true } else { self.set_model(idx, args.to_string()) },
+            "/effort" => {
+                let e = args.trim().to_lowercase();
+                if e.is_empty() { self.input.open_model = true } else { self.set_effort(idx, if e == "default" || e == "auto" { None } else { Some(e) }) }
+            }
+            "/permissions" | "/mode" => if args.is_empty() { self.input.open_mode = true } else if let Some(m) = PermissionMode::from_cli(args.trim()) { self.set_perm(idx, m) } else { self.input.open_mode = true },
             "/plan" => self.set_perm(idx, PermissionMode::Plan),
             "/usage" | "/cost" => self.modal = Some(Modal::Usage),
             "/context" => self.modal = Some(Modal::Context),
@@ -543,6 +547,19 @@ impl App {
             }
         }
         true
+    }
+
+    /// Datei über den Dialog anhängen: als @-Erwähnung in den Composer.
+    fn attach_file(&mut self, idx: usize) {
+        let cwd = self.live[idx].rec.cfg.cwd.clone();
+        if let Some(files) = rfd::FileDialog::new().set_directory(&cwd).pick_files() {
+            for f in files {
+                let shown = f.strip_prefix(&cwd).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| f.display().to_string());
+                if !self.input.text.is_empty() && !self.input.text.ends_with(' ') { self.input.text.push(' '); }
+                self.input.text.push_str(&format!("@{shown} "));
+            }
+            self.input.focus_next = true;
+        }
     }
 
     /// Laufende Antwort abbrechen: Turn per interrupt beenden, offene Rückfragen verwerfen.
@@ -783,6 +800,17 @@ impl eframe::App for App {
             ]
         });
         let [k_new, k_set, k_side, k_open, k_git, k_search, k_zin, k_zout, k_z0, k_esc] = k;
+        // Menüs wie in der Desktop-App: Strg+Shift+I Modell, Strg+Shift+E Denkaufwand, Strg+Shift+M Modus; Shift+Tab rotiert den Modus
+        let in_chat = self.side.view == sidebar::View::Chat;
+        let [k_model, k_effort, k_mode, k_cycle] = ui.input_mut(|i| {
+            let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+            [
+                in_chat && i.consume_key(cs, egui::Key::I), in_chat && i.consume_key(cs, egui::Key::E),
+                in_chat && i.consume_key(cs, egui::Key::M), in_chat && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab),
+            ]
+        });
+        if k_model || k_effort { self.input.open_model = true; }
+        if k_mode { self.input.open_mode = true; }
         let maxi = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         let p = theme::pal_ui(ui);
 
@@ -858,6 +886,10 @@ impl eframe::App for App {
         }
         if self.active.map_or(true, |i| i >= self.live.len()) { self.active = None; self.switch_context(); }
         let idx = self.active.unwrap();
+        if k_cycle && !self.live[idx].rec.cfg.chat_only {
+            let next = self.live[idx].rec.cfg.permission_mode.next();
+            self.set_perm(idx, next);
+        }
         if k_esc { self.stop(idx); }
 
         // ---- Main area ----
@@ -919,8 +951,21 @@ impl eframe::App for App {
             match a {
                 input::InputAction::Send(tx) => self.send(tx),
                 input::InputAction::Stop => self.stop(idx),
-                input::InputAction::OpenModel => self.modal = Some(commands::Modal::Model),
-                input::InputAction::OpenPermissions => self.modal = Some(commands::Modal::Permissions),
+                input::InputAction::SetModel(m) => self.set_model(idx, m),
+                input::InputAction::SetEffort(e) => self.set_effort(idx, e),
+                input::InputAction::SetMode(m) => {
+                    if m == PermissionMode::BypassPermissions { self.toasts.error(ui.ctx(), t("Achtung: Ohne Rückfrage führt Claude alles direkt aus.", "Careful: Claude now runs everything without asking.")); }
+                    self.set_perm(idx, m)
+                }
+                input::InputAction::AttachFile => self.attach_file(idx),
+                input::InputAction::AddDir => {
+                    if let Some(d) = rfd::FileDialog::new().set_title(t("Ordner hinzufügen", "Add folder")).pick_folder() {
+                        let l = &mut self.live[idx];
+                        if !l.rec.cfg.extra_dirs.contains(&d) { l.rec.cfg.extra_dirs.push(d.clone()); l.dirty = true; }
+                        if l.handle.is_some() { if l.running { l.pending_restart = true; } else { self.restart(idx); } }
+                        self.toasts.info(ui.ctx(), format!("{} {}", t("Ordner hinzugefügt:", "Folder added:"), d.display()));
+                    }
+                }
                 input::InputAction::OpenContext => self.modal = Some(commands::Modal::Context),
                 input::InputAction::SetBackend(b) => { self.live[idx].rec.cfg.backend = b.clone(); self.settings.default_backend = b; self.settings_dirty = true; self.restart(idx); }
             }
@@ -1027,3 +1072,4 @@ impl eframe::App for App {
 // change 015 - Berechtigungsanfragen als Warteschlange, Stop und Esc verwerfen offene Karten
 // change 016 - CLI-Sessions: lokale Kopie beim Fortsetzen und Umbenennen, Loeschen blendet aus, Speichern alle 10 s waehrend einer Antwort, Retry ersetzt die letzte Antwort, Fehler als Toast
 // change 017 - Nutzungslimits: Sidebar-Ring, Composer-Banner, /usage mit Abo-Limits, Abfrage alle 5 Min und nach jeder Antwort
+// change 018 - Modell- und Modus-Popup im Composer, Strg+Shift+I E M, Shift+Tab rotiert den Modus, /effort, /mode, Plus-Menue mit Anhang und Ordner
