@@ -904,11 +904,15 @@ impl eframe::App for App {
         // Session items: cached index + live (unsaved) sessions
         let mut items: Vec<sidebar::SessionItem> = self.index.iter()
             .filter(|e| self.live_index(&e.id).is_none())
-            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only })
+            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only, pinned: false, archived: false })
             .collect();
         for l in &self.live {
             if l.rec.blocks.is_empty() && !l.running { continue; }
-            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), cwd: l.rec.cfg.cwd.clone(), updated_unix: l.rec.updated_unix, running: l.running, tokens: l.rec.tokens_in + l.rec.tokens_out, chat_only: l.rec.cfg.chat_only });
+            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), cwd: l.rec.cfg.cwd.clone(), updated_unix: l.rec.updated_unix, running: l.running, tokens: l.rec.tokens_in + l.rec.tokens_out, chat_only: l.rec.cfg.chat_only, pinned: false, archived: false });
+        }
+        for it in items.iter_mut() {
+            it.pinned = self.settings.pinned_sessions.contains(&it.id);
+            it.archived = self.settings.archived_sessions.contains(&it.id);
         }
         let total_tokens: u64 = items.iter().map(|i| i.tokens).sum();
         let active_id = self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.id.clone());
@@ -954,6 +958,17 @@ impl eframe::App for App {
                 sidebar::SidebarAction::Select(id) => self.select_session(&id),
                 sidebar::SidebarAction::Rename(id, tt) => self.rename_session(&id, &tt),
                 sidebar::SidebarAction::Delete(id) => self.delete_session(&id),
+                sidebar::SidebarAction::Pin(id, on) => {
+                    self.settings.pinned_sessions.retain(|x| *x != id);
+                    if on { self.settings.pinned_sessions.push(id); }
+                    self.settings_dirty = true;
+                }
+                sidebar::SidebarAction::Archive(id, on) => {
+                    self.settings.archived_sessions.retain(|x| *x != id);
+                    self.settings.pinned_sessions.retain(|x| *x != id);
+                    if on { self.settings.archived_sessions.push(id); }
+                    self.settings_dirty = true;
+                }
                 sidebar::SidebarAction::SwitchView(v) => { self.side.view = v; if v == sidebar::View::Git { self.refresh_git(); } }
                 sidebar::SidebarAction::SetCodeMode(m) => { self.settings.code_mode = m; self.settings_dirty = true; self.switch_context(); }
                 sidebar::SidebarAction::PickProject => pick = true,
@@ -1213,3 +1228,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 019 - Rueckfrage-Karten: Plan bestaetigen setzt den Modus, AskUserQuestion, drei Optionen mit Tastatur, Esc lehnt ab statt zu stoppen
 // change 020 - Nachrichten-Warteschlange waehrend einer Antwort, angeheftete Todo-Liste, Subagent-Fortschritt
 // change 021 - Bilder anhaengen per Dialog, Ziehen und Strg+V, Nachricht bearbeiten und Retry setzen die CLI per resume-session-at und fork-session an der richtigen Stelle neu an
+// change 022 - Sidebar: Anheften und Archivieren werden in den Einstellungen gespeichert

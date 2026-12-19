@@ -44,6 +44,10 @@ pub struct Settings {
     pub hidden_sessions: Vec<String>,
     /// Standard-Denkaufwand fuer neue Sessions (None = Standard der CLI).
     pub default_effort: Option<String>,
+    /// Angeheftete Sessions (oben in der Liste).
+    pub pinned_sessions: Vec<String>,
+    /// Archivierte Sessions (aus der Liste ausgeblendet, im Archiv sichtbar).
+    pub archived_sessions: Vec<String>,
 }
 
 impl Default for Settings {
@@ -70,6 +74,8 @@ impl Default for Settings {
             models_cache: Vec::new(),
             hidden_sessions: Vec::new(),
             default_effort: None,
+            pinned_sessions: Vec::new(),
+            archived_sessions: Vec::new(),
         }
     }
 }
@@ -210,3 +216,4 @@ mod tests {
 // change 003 - Security: kein Klartext-Fallback fuer den API-Key ausserhalb von Tests - Migration von apikey.txt in den Schluesselbund
 // change 004 - Sprache und Seitenleisten-Modus Chat oder Code
 // change 005 - Cache fuer Limits und Modelle, ausgeblendete CLI-Sessions, Standard-Denkaufwand
+// change 006 - angeheftete und archivierte Sessions

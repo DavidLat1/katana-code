@@ -20,6 +20,29 @@ pub struct SessionItem {
     pub running: bool,
     pub tokens: u64,
     pub chat_only: bool,
+    pub pinned: bool,
+    pub archived: bool,
+}
+
+/// Datumsgruppe einer Session (lokaler Kalendertag).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DateGroup { Today, Yesterday, Week, Month, Older }
+
+impl DateGroup {
+    pub fn of(updated_unix: u64, now_unix: u64, offset_secs: i64) -> Self {
+        let day = |u: u64| (u as i64 + offset_secs).div_euclid(86_400);
+        let d = day(now_unix) - day(updated_unix);
+        match d { i64::MIN..=0 => Self::Today, 1 => Self::Yesterday, 2..=6 => Self::Week, 7..=29 => Self::Month, _ => Self::Older }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => t("Heute", "Today"),
+            Self::Yesterday => t("Gestern", "Yesterday"),
+            Self::Week => t("Letzte 7 Tage", "Previous 7 days"),
+            Self::Month => t("Letzte 30 Tage", "Previous 30 days"),
+            Self::Older => t("Älter", "Older"),
+        }
+    }
 }
 
 impl SessionItem {
@@ -45,6 +68,8 @@ pub enum SidebarAction {
     PickProject,
     OpenProject(PathBuf),
     ToggleSidebar,
+    Pin(String, bool),
+    Archive(String, bool),
 }
 
 #[derive(Default)]
@@ -56,6 +81,8 @@ pub struct SidebarState {
     popup_hovered: bool,
     renaming: Option<(String, String)>,
     confirm_delete: Option<String>,
+    /// Archiv statt der normalen Liste zeigen.
+    show_archive: bool,
 }
 
 pub struct SidebarInput<'a> {
@@ -191,20 +218,48 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
         ui.add_space(10.0);
 
         // ---- Session list for current mode / project ----
-        let mut list: Vec<&SessionItem> = inp.sessions.iter().filter(|s| {
+        let in_scope: Vec<&SessionItem> = inp.sessions.iter().filter(|s| {
             if inp.code_mode { !s.chat_only && inp.project.map_or(true, |pp| same_path(&s.cwd, pp)) } else { s.chat_only }
         }).collect();
-        list.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
-        ui.label(RichText::new(t("Zuletzt", "Recents")).small().strong().color(p.dim));
+        let archived_n = in_scope.iter().filter(|s| s.archived).count();
+        if archived_n == 0 { st.show_archive = false; }
+        let mut list: Vec<&SessionItem> = in_scope.into_iter().filter(|s| s.archived == st.show_archive).collect();
+        list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated_unix.cmp(&a.updated_unix)));
+        if st.show_archive {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Archiv", "Archive")).small().strong().color(p.dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t("← Zurück", "← Back")).clicked() { st.show_archive = false; }
+                });
+            });
+        }
         ui.add_space(2.0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let off = i18n::local_offset_secs();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if list.is_empty() {
                 ui.add_space(6.0);
                 let hint = if inp.code_mode { t("Noch keine Sessions in diesem Projekt.", "No sessions in this project yet.") } else { t("Noch keine Chats.", "No chats yet.") };
                 ui.label(RichText::new(hint).color(p.dim).size(12.5));
             }
+            // Gruppen: Angeheftet, dann Heute / Gestern / Letzte 7 Tage / Letzte 30 Tage / Älter
+            let mut last: Option<Option<DateGroup>> = None;
             for s in list {
+                let g = if s.pinned && !st.show_archive { None } else { Some(DateGroup::of(s.updated_unix, now, off)) };
+                if last != Some(g) {
+                    if last.is_some() { ui.add_space(8.0); }
+                    let label = g.map_or(t("Angeheftet", "Pinned"), |g| g.label());
+                    ui.label(RichText::new(label).small().strong().color(p.dim));
+                    ui.add_space(2.0);
+                    last = Some(g);
+                }
                 session_row(ui, st, s, inp.active == Some(s.id.as_str()), &mut actions);
+            }
+            if archived_n > 0 && !st.show_archive {
+                ui.add_space(10.0);
+                if ui.add(egui::Label::new(RichText::new(format!("🗄  {} ({archived_n})", t("Archiv", "Archive"))).size(12.0).color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    st.show_archive = true;
+                }
             }
         });
     });
@@ -318,28 +373,65 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
             let a = (0.55 + 0.45 * (tt * 4.0).sin()) as f32;
             ui.painter().circle_filled(pos2(rect.max.x - 14.0, rect.center().y), 4.0, p.accent.gamma_multiply(a));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        } else if resp.hovered() {
-            ui.painter().text(pos2(rect.max.x - 14.0, rect.center().y), Align2::CENTER_CENTER, "⋯", FontId::proportional(15.0), p.dim);
+        } else if s.pinned && !resp.hovered() {
+            ui.painter().text(pos2(rect.max.x - 14.0, rect.min.y + 14.0), Align2::CENTER_CENTER, "📌", FontId::proportional(10.0), p.dim);
         }
     }
-    if resp.clicked() { actions.push(SidebarAction::Select(s.id.clone())); }
+    // ⋯-Knopf: klickbar, öffnet dasselbe Menü wie der Rechtsklick
+    let dots_rect = egui::Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(24.0, 24.0));
+    let dots = ui.interact(dots_rect, ui.id().with(("dots", &s.id)), Sense::click());
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&dots));
+    if !s.running && (resp.hovered() || dots.hovered() || menu_open) {
+        if dots.hovered() { ui.painter().rect_filled(dots_rect, 6, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        ui.painter().text(dots_rect.center(), Align2::CENTER_CENTER, "⋯", FontId::proportional(16.0), if dots.hovered() { p.text } else { p.dim });
+    }
+    if resp.clicked() && !dots.clicked() { actions.push(SidebarAction::Select(s.id.clone())); }
+    egui::Popup::menu(&dots).width(190.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| row_menu(ui, st, s, actions));
+    resp.context_menu(|ui| row_menu(ui, st, s, actions));
+}
+
+/// Menü einer Session: Anheften, Umbenennen, Archivieren, Löschen (mit Rückfrage).
+fn row_menu(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, actions: &mut Vec<SidebarAction>) {
+    let p: &Palette = pal_ui(ui);
     let id = s.id.clone();
-    let title = s.title.clone();
-    resp.context_menu(|ui| {
-        if ui.button(t("Umbenennen", "Rename")).clicked() {
-            st.renaming = Some((id.clone(), title.clone()));
+    if !s.archived {
+        let pin = if s.pinned { t("📌  Lösen", "📌  Unpin") } else { t("📌  Anheften", "📌  Pin") };
+        if ui.button(pin).clicked() { actions.push(SidebarAction::Pin(id.clone(), !s.pinned)); ui.close(); }
+    }
+    if ui.button(t("✎  Umbenennen", "✎  Rename")).clicked() {
+        st.renaming = Some((id.clone(), s.title.clone()));
+        ui.close();
+    }
+    let arch = if s.archived { t("↩  Wiederherstellen", "↩  Unarchive") } else { t("🗄  Archivieren", "🗄  Archive") };
+    if ui.button(arch).clicked() { actions.push(SidebarAction::Archive(id.clone(), !s.archived)); ui.close(); }
+    ui.separator();
+    if st.confirm_delete.as_deref() == Some(id.as_str()) {
+        if ui.button(RichText::new(t("🗑  Wirklich löschen?", "🗑  Really delete?")).color(p.red)).clicked() {
+            actions.push(SidebarAction::Delete(id.clone()));
+            st.confirm_delete = None;
             ui.close();
         }
-        if st.confirm_delete.as_deref() == Some(id.as_str()) {
-            if ui.button(RichText::new(t("Wirklich löschen?", "Really delete?")).color(p.red)).clicked() {
-                actions.push(SidebarAction::Delete(id.clone()));
-                st.confirm_delete = None;
-                ui.close();
-            }
-        } else if ui.button(t("Löschen", "Delete")).clicked() {
-            st.confirm_delete = Some(id.clone());
-        }
-    });
+    } else if ui.button(RichText::new(t("🗑  Löschen", "🗑  Delete")).color(p.red)).clicked() {
+        st.confirm_delete = Some(id.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DateGroup;
+
+    #[test]
+    fn date_groups_use_local_days() {
+        let day = 86_400u64;
+        let now = 20_000 * day + 10 * 3600; // 10:00 UTC
+        assert_eq!(DateGroup::of(now - 3600, now, 0), DateGroup::Today);
+        assert_eq!(DateGroup::of(now - 11 * 3600, now, 0), DateGroup::Yesterday); // 23:00 am Vortag
+        assert_eq!(DateGroup::of(now - 11 * 3600, now, 2 * 3600), DateGroup::Today); // UTC+2: 01:00 heute
+        assert_eq!(DateGroup::of(now - 3 * day, now, 0), DateGroup::Week);
+        assert_eq!(DateGroup::of(now - 20 * day, now, 0), DateGroup::Month);
+        assert_eq!(DateGroup::of(now - 90 * day, now, 0), DateGroup::Older);
+        assert_eq!(DateGroup::of(now + 60, now, 0), DateGroup::Today);
+    }
 }
 
 // change 001 - sidebar.rs: Sessionliste, Suche, Gruppierung, Kontextmenue, Ansichtsumschalter
@@ -347,3 +439,4 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
 // change 003 - Vektor-Icons fuer Navigation, Umschalter, Suche und Projektwahl
 // change 004 - Sessionsuche: Enter und Pfeiltasten werden vor dem Textfeld abgefangen - Enter oeffnet den Treffer
 // change 005 - Footer: Nutzungsring mit 5-h- und Wochenlimit statt Token-Summe, Popover mit allen Limits
+// change 006 - Datumsgruppen Heute Gestern 7 und 30 Tage Aelter, Anheften, Archiv, klickbares Drei-Punkte-Menue
