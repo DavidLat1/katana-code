@@ -68,6 +68,45 @@ pub fn ask_once(cwd: &std::path::Path, prompt: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// Abo-Limits ohne offene Session abfragen: kurzlebige CLI, nur `initialize` + `get_usage`
+/// (kein Prompt, keine Tokens, keine gespeicherte Session), danach wird der Prozess beendet.
+pub fn query_usage_once(cwd: &std::path::Path) -> anyhow::Result<Vec<RateLimitInfo>> {
+    use std::io::{BufRead, Write};
+    let mut cmd = std::process::Command::new(program());
+    cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+              "--no-session-persistence", "--strict-mcp-config", "--tools", ""])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    let mut ch = cmd.spawn()?;
+    let mut stdin = ch.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?;
+    let stdout = ch.stdout.take().ok_or_else(|| anyhow::anyhow!("stdout"))?;
+    stdin.write_all(control_request_line("ku_init", "initialize", json!({})).as_bytes())?;
+    stdin.write_all(control_request_line("ku_usage", "get_usage", json!({})).as_bytes())?;
+    stdin.flush()?;
+    // Lesen im eigenen Thread, damit ein hängender Prozess nach 30 s sicher beendet wird
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            let r = &v["response"];
+            if v["type"] == "control_response" && r["request_id"] == "ku_usage" {
+                let _ = tx.send(if r["subtype"] == "success" { Ok(parse_usage_response(&r["response"])) }
+                                else { Err(anyhow::anyhow!("get_usage: {}", s(&r["error"]))) });
+                return;
+            }
+        }
+        let _ = tx.send(Err(anyhow::anyhow!("claude ended without usage data")));
+    });
+    let res = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| Err(anyhow::anyhow!("get_usage timeout")));
+    drop(stdin);
+    let _ = ch.kill();
+    let _ = ch.wait();
+    res
+}
+
 fn raw_log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("KATANA_LOG_RAW").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false))
@@ -949,3 +988,4 @@ mod tests {
 // change 004 - MessageUuid aus assistant- und user-Zeilen, --resume-session-at mit --fork-session fuer Nachricht bearbeiten
 // change 005 - Aufraeumen: Testhilfe nur in Tests
 // change 006 - ask_once: einmalige Haiku-Anfrage ohne Werkzeuge und ohne gespeicherte Session
+// change 007 - query_usage_once: Abo-Limits ohne offene Session über kurzlebige CLI abfragen - nur initialize und get_usage, Timeout 30 s

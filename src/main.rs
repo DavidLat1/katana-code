@@ -97,6 +97,8 @@ fn snapshot(cwd: &std::path::Path) -> anyhow::Result<GitSnap> {
 enum CmdMsg {
     Doctor(Vec<commands::Check>),
     Mcp(String),
+    /// Abo-Limits aus der kurzlebigen CLI-Abfrage (None = fehlgeschlagen).
+    Usage(Option<Vec<RateLimitInfo>>),
 }
 
 enum GitMsg {
@@ -168,7 +170,10 @@ struct App {
     toasts: toast::Toasts,
     cmd_tx: Sender<CmdMsg>,
     cmd_rx: Receiver<CmdMsg>,
-    last_usage_query: std::time::Instant,
+    /// Letzte Limit-Abfrage (None = sofort fällig, z.B. beim Start).
+    last_usage_query: Option<std::time::Instant>,
+    usage_busy: bool,
+    was_focused: bool,
     last_running_save: std::time::Instant,
 }
 
@@ -191,7 +196,7 @@ impl App {
             panel: Default::default(), palette: Default::default(), notices: vec![], last_dark: dark_for(settings.theme, &cc.egui_ctx), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
-            last_usage_query: std::time::Instant::now(),
+            last_usage_query: None, usage_busy: false, was_focused: true,
             last_running_save: std::time::Instant::now(),
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
@@ -1034,11 +1039,37 @@ impl App {
         self.settings_dirty = true;
     }
 
-    /// Abo-Limits regelmäßig (alle 5 Min.) über eine laufende CLI abfragen.
-    fn poll_usage(&mut self) {
-        if self.last_usage_query.elapsed().as_secs() < 300 { return; }
-        self.last_usage_query = std::time::Instant::now();
-        if let Some(l) = self.live.iter().find(|l| l.handle.is_some() && l.rec.cfg.backend == BackendKind::Cli) { l.send_cmd(BackendCmd::QueryUsage); }
+    /// Abo-Limits live halten: sofort beim Start, alle 5 Min. im Vordergrund (15 Min. im Hintergrund)
+    /// und beim Zurückkehren ins Fenster. Läuft eine Claude-Session, fragt sie per Control-Protokoll,
+    /// sonst eine kurzlebige CLI ohne Prompt (keine Tokens). Zwischen den Abfragen schläft die UI.
+    fn poll_usage(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let refocus = focused && !self.was_focused;
+        self.was_focused = focused;
+        let interval = if focused { 300 } else { 900 };
+        let age = self.last_usage_query.map(|t| t.elapsed().as_secs());
+        let due = match age { None => true, Some(a) => a >= interval || (refocus && a >= 60) };
+        if !due {
+            // die UI zum nächsten Termin aufwecken (sonst zeichnet egui im Leerlauf nicht neu)
+            let left = interval.saturating_sub(age.unwrap_or(0)).max(1);
+            ctx.request_repaint_after(std::time::Duration::from_secs(left));
+            return;
+        }
+        self.last_usage_query = Some(std::time::Instant::now());
+        ctx.request_repaint_after(std::time::Duration::from_secs(interval));
+        if let Some(l) = self.live.iter().find(|l| l.handle.is_some() && l.rec.cfg.backend == BackendKind::Cli) {
+            l.send_cmd(BackendCmd::QueryUsage);
+            return;
+        }
+        if self.usage_busy || self.set_view.cli_logged_in != Some(true) { return; }
+        self.usage_busy = true;
+        let tx = self.cmd_tx.clone(); let ctx = ctx.clone();
+        let cwd = settings::base_dir();
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&cwd);
+            let r = backend::cli::query_usage_once(&cwd).ok();
+            let _ = tx.send(CmdMsg::Usage(r)); ctx.request_repaint();
+        });
     }
 
     fn autosave(&mut self) {
@@ -1140,6 +1171,7 @@ impl App {
             match (m, self.modal.as_mut()) {
                 (CmdMsg::Doctor(v), Some(commands::Modal::Doctor(r))) => *r = Some(v),
                 (CmdMsg::Mcp(v), Some(commands::Modal::Mcp(r))) => *r = Some(v),
+                (CmdMsg::Usage(v), _) => { self.usage_busy = false; for r in v.unwrap_or_default() { self.update_limit(r); } }
                 _ => {}
             }
         }
@@ -1220,7 +1252,7 @@ impl eframe::App for App {
         self.poll_backend();
         self.poll_git();
         self.poll_cmd();
-        self.poll_usage();
+        self.poll_usage(&ui.ctx().clone());
         self.track_window(ui.ctx());
         self.autosave();
         self.refresh_index();
@@ -1612,7 +1644,7 @@ impl eframe::App for App {
                     self.toasts.info(ui.ctx(), t("CLI-Sessions werden wieder angezeigt.", "CLI sessions are shown again."));
                 }
                 settings_view::SettingsAction::WipeSessions => self.wipe_sessions(),
-                settings_view::SettingsAction::RefreshUsage => { self.last_usage_query = std::time::Instant::now() - std::time::Duration::from_secs(600); self.poll_usage(); }
+                settings_view::SettingsAction::RefreshUsage => { self.last_usage_query = None; let c = self.ctx.clone(); self.poll_usage(&c); }
             }
         }
         // ---- Drag & drop: dropped files become @mentions ----
@@ -1712,7 +1744,7 @@ impl eframe::App for App {
                         Ok(_) => self.toasts.info(ui.ctx(), t("CLAUDE.md gespeichert", "CLAUDE.md saved")),
                         Err(e) => self.toasts.error(ui.ctx(), format!("{}: {e}", t("Fehler", "Error"))),
                     },
-                    commands::ModalAction::RefreshUsage => { self.last_usage_query = std::time::Instant::now() - std::time::Duration::from_secs(600); self.poll_usage(); }
+                    commands::ModalAction::RefreshUsage => { self.last_usage_query = None; let c = self.ctx.clone(); self.poll_usage(&c); }
                     commands::ModalAction::CliContext => self.send_raw(idx, "/context".into(), "/context".into(), vec![]),
                 }
             }
@@ -1795,3 +1827,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 032 - Codex und Antigravity als Backend: Start, Wechsel mit Verlaufsuebergabe, Modellwahl, Status und Anmeldung
 // change 033 - Einstellungen ohne aeusseren Scrollbereich, Anbieter hinzufuegen oeffnet direkt die Seite KI-Anbieter
 // change 034 - Entwurf pro Session: angefangener Text bleibt beim Wechseln der Session erhalten
+// change 035 - Nutzungslimits live: Abfrage sofort beim Start, alle 5 Min im Vordergrund, 15 Min im Hintergrund, beim Zurückkehren ins Fenster - ohne Session über kurzlebige CLI, UI schläft dazwischen

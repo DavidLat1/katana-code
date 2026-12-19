@@ -7,6 +7,11 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
+### Changed
+- Usage limits now update live: right after the app starts, every 5 minutes while the window is in front (every 15 minutes in the background) and when you return to the window. No open chat session is needed: Katana asks a short-lived Claude CLI for the limits without sending a prompt, so no tokens are used.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

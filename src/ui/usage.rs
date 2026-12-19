@@ -106,7 +106,7 @@ pub fn ring_button(ui: &mut egui::Ui, limits: &[RateLimitInfo], size: f32) -> eg
     paint_ring(ui.painter(), rect.center(), size * 0.32, 2.4, f, p.card_hover, color(p, f));
     if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     let tip = sorted(limits).iter().map(|l| format!("{}: {:.0} %  {}", kind_label(&l.kind), util(l) * 100.0, reset_text(l))).collect::<Vec<_>>().join("\n");
-    let resp = resp.on_hover_text(if tip.is_empty() { t("Noch keine Limit-Daten – kommt mit der ersten Antwort", "No limit data yet – arrives with the first answer").to_string() } else { tip });
+    let resp = resp.on_hover_text(if tip.is_empty() { t("Limits werden geladen …", "Loading usage limits …").to_string() } else { tip });
     egui::Popup::menu(&resp).width(300.0).show(|ui| { popover(ui, limits); });
     resp
 }
@@ -142,7 +142,7 @@ pub fn popover(ui: &mut egui::Ui, limits: &[RateLimitInfo]) {
     ui.add_space(6.0);
     let list = sorted(limits);
     if list.is_empty() {
-        ui.label(RichText::new(t("Noch keine Daten. Sie kommen mit der ersten Antwort über die Claude CLI.", "No data yet. It arrives with the first answer via the Claude CLI.")).size(12.0).color(p.dim));
+        ui.label(RichText::new(t("Noch keine Daten. Sie werden automatisch über die Claude CLI geladen (Anmeldung nötig).", "No data yet. They load automatically via the Claude CLI (sign-in required).")).size(12.0).color(p.dim));
         return;
     }
     for l in &list { bar_row(ui, l); }
@@ -210,3 +210,4 @@ mod tests {
 }
 
 // change 001 - usage.rs: Nutzungslimits mit Ring, Balken, Popover, Sidebar-Text und Composer-Banner
+// change 002 - Texte: Limits laden automatisch, nicht erst mit der ersten Antwort
