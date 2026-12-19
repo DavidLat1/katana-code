@@ -3,10 +3,11 @@ use super::i18n::t as tr;
 use super::icons::{self, Icon};
 use super::theme::{self, pal_ui, Palette};
 use crate::core::Block;
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontFamily, FontId, RichText, Sense, Stroke, UiBuilder, Vec2, WidgetText};
+
+use egui::{Color32, FontFamily, FontId, RichText, Sense, Stroke, UiBuilder, Vec2};
 use std::collections::HashMap;
-use std::sync::Arc;
+
+use super::markdown::{parse_md, render_nodes, Node};
 
 /// Offene Berechtigungsanfrage (aus UiEvent::PermissionRequest).
 #[derive(Clone, Debug)]
@@ -29,182 +30,10 @@ pub enum ChatAction {
 
 // ---------------------------------------------------------------- Markdown
 
-enum Node {
-    Text(Arc<LayoutJob>),
-    Quote(Arc<LayoutJob>),
-    Code { lang: String, text: String },
-    Rule,
-}
-
 struct MdEntry {
     len: usize,
     key: (bool, i32),
     nodes: Vec<Node>,
-}
-
-fn fmt(p: &Palette, size: f32) -> TextFormat {
-    TextFormat { font_id: FontId::new(size, FontFamily::Proportional), color: p.text, ..Default::default() }
-}
-
-fn push_inline(job: &mut LayoutJob, src: &str, base: &TextFormat, p: &Palette, size: f32) {
-    let b = src.as_bytes();
-    let (mut i, mut start) = (0usize, 0usize);
-    let flush = |job: &mut LayoutJob, from: usize, to: usize| {
-        if to > from { job.append(&src[from..to], 0.0, base.clone()); }
-    };
-    while i < b.len() {
-        match b[i] {
-            b'`' => {
-                if let Some(e) = src[i + 1..].find('`') {
-                    flush(job, start, i);
-                    let mut f = base.clone();
-                    f.font_id = FontId::new(size * 0.92, FontFamily::Monospace);
-                    f.background = p.code_bg;
-                    f.color = p.accent;
-                    job.append(&src[i + 1..i + 1 + e], 0.0, f);
-                    i += e + 2;
-                    start = i;
-                    continue;
-                }
-            }
-            b'*' if src[i..].starts_with("**") => {
-                if let Some(e) = src[i + 2..].find("**") {
-                    if e > 0 {
-                        flush(job, start, i);
-                        let mut f = base.clone();
-                        f.font_id = FontId::new(base.font_id.size, theme::bold());
-                        job.append(&src[i + 2..i + 2 + e], 0.0, f);
-                        i += e + 4;
-                        start = i;
-                        continue;
-                    }
-                }
-            }
-            b'*' | b'_' if i + 1 < b.len() && b[i + 1] != b' ' && b[i + 1] != b[i] => {
-                let m = b[i] as char;
-                let prev_ok = i == 0 || !(b[i - 1] as char).is_alphanumeric();
-                if prev_ok {
-                    if let Some(e) = src[i + 1..].find(m) {
-                        if e > 0 && !src[i + 1..i + 1 + e].contains('\n') {
-                            flush(job, start, i);
-                            let mut f = base.clone();
-                            f.italics = true;
-                            job.append(&src[i + 1..i + 1 + e], 0.0, f);
-                            i += e + 2;
-                            start = i;
-                            continue;
-                        }
-                    }
-                }
-            }
-            b'[' => {
-                if let Some(e) = src[i + 1..].find("](") {
-                    if let Some(e2) = src[i + 1 + e + 2..].find(')') {
-                        flush(job, start, i);
-                        let mut f = base.clone();
-                        f.color = p.accent;
-                        f.underline = Stroke::new(1.0, p.accent);
-                        job.append(&src[i + 1..i + 1 + e], 0.0, f);
-                        i += e + 2 + 1 + e2 + 1;
-                        start = i;
-                        continue;
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-        while i < b.len() && !src.is_char_boundary(i) { i += 1; }
-    }
-    flush(job, start, b.len());
-}
-
-fn new_job() -> LayoutJob {
-    let mut j = LayoutJob::default();
-    j.wrap.max_width = f32::INFINITY;
-    j
-}
-
-fn parse_md(src: &str, p: &Palette, size: f32) -> Vec<Node> {
-    let mut nodes = Vec::new();
-    let mut para: Vec<&str> = Vec::new();
-    let base = fmt(p, size);
-    let flush_para = |para: &mut Vec<&str>, nodes: &mut Vec<Node>| {
-        if para.is_empty() { return; }
-        let mut j = new_job();
-        for (n, l) in para.iter().enumerate() {
-            if n > 0 { j.append("\n", 0.0, base.clone()); }
-            push_inline(&mut j, l, &base, p, size);
-        }
-        nodes.push(Node::Text(Arc::new(j)));
-        para.clear();
-    };
-    let mut lines = src.lines().peekable();
-    while let Some(line) = lines.next() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("```") {
-            flush_para(&mut para, &mut nodes);
-            let lang = rest.trim().to_owned();
-            let mut code = String::new();
-            for l in lines.by_ref() {
-                if l.trim_start().starts_with("```") { break; }
-                if !code.is_empty() { code.push('\n'); }
-                code.push_str(l);
-            }
-            nodes.push(Node::Code { lang, text: code });
-        } else if t.is_empty() {
-            flush_para(&mut para, &mut nodes);
-        } else if t.starts_with("---") && t.chars().all(|c| c == '-') || t == "***" {
-            flush_para(&mut para, &mut nodes);
-            nodes.push(Node::Rule);
-        } else if t.starts_with('#') {
-            flush_para(&mut para, &mut nodes);
-            let lvl = t.chars().take_while(|c| *c == '#').count().min(6);
-            let txt = t[lvl..].trim();
-            let sz = size * match lvl { 1 => 1.5, 2 => 1.3, 3 => 1.15, _ => 1.05 };
-            let mut j = new_job();
-            let mut f = base.clone();
-            f.font_id = FontId::new(sz, if lvl <= 2 { theme::serif() } else { theme::bold() });
-            push_inline(&mut j, txt, &f, p, sz);
-            nodes.push(Node::Text(Arc::new(j)));
-        } else if t.starts_with('|') {
-            flush_para(&mut para, &mut nodes);
-            let mut tbl = String::from(line);
-            while let Some(n) = lines.peek() {
-                if n.trim_start().starts_with('|') { tbl.push('\n'); tbl.push_str(n); lines.next(); } else { break; }
-            }
-            nodes.push(Node::Code { lang: String::new(), text: tbl });
-        } else if let Some(q) = t.strip_prefix('>') {
-            flush_para(&mut para, &mut nodes);
-            let mut j = new_job();
-            let mut f = base.clone();
-            f.color = p.dim;
-            push_inline(&mut j, q.trim_start(), &f, p, size);
-            nodes.push(Node::Quote(Arc::new(j)));
-        } else {
-            let indent = line.len() - t.len();
-            let bullet = if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
-                Some(("•", &t[2..]))
-            } else {
-                let d = t.chars().take_while(|c| c.is_ascii_digit()).count();
-                if d > 0 && d < 4 && t[d..].starts_with(". ") { Some((&t[..d + 1], &t[d + 2..])) } else { None }
-            };
-            if let Some((mark, rest)) = bullet {
-                flush_para(&mut para, &mut nodes);
-                let mut j = new_job();
-                let pad = " ".repeat(indent.min(12) + 1);
-                let mut f = base.clone();
-                f.color = p.accent;
-                j.append(&format!("{pad}{mark}  "), 0.0, f);
-                push_inline(&mut j, rest, &base, p, size);
-                nodes.push(Node::Text(Arc::new(j)));
-            } else {
-                para.push(line);
-            }
-        }
-    }
-    flush_para(&mut para, &mut nodes);
-    nodes
 }
 
 // ---------------------------------------------------------------- State
@@ -346,7 +175,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
 
     // Scrolled up: round button that jumps back to the newest message.
     let max_off = (out.content_size.y - out.inner_rect.height()).max(0.0);
-    let away = max_off - out.state.offset().y;
+    let away = max_off - out.state.clamped_offset().y;
     if away > 120.0 {
         let p = pal_ui(ui);
         let c = egui::pos2(theme::snap(ui, out.inner_rect.center().x), theme::snap(ui, out.inner_rect.max.y - 30.0));
@@ -517,7 +346,7 @@ fn plan_card(ui: &mut egui::Ui, cs: &mut CardState, pv: &PermissionView, fs: f32
     egui::Frame::new().fill(p.bg).corner_radius(8).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
-            if let Some((_, nodes)) = &cs.plan_md { render_nodes(ui, nodes, p); }
+            if let Some((_, nodes)) = &cs.plan_md { render_nodes(ui, nodes, p, usize::MAX); }
         });
     });
     ui.add_space(8.0);
@@ -730,43 +559,7 @@ fn markdown(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, text: &str, key: 
         st.md.insert(idx, MdEntry { len: text.len(), key, nodes });
     }
     let entry = &st.md[&idx];
-    render_nodes(ui, &entry.nodes, p);
-}
-
-fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette) {
-    for (n, node) in nodes.iter().enumerate() {
-        match node {
-            Node::Text(job) => { ui.add(egui::Label::new(WidgetText::LayoutJob(job.clone())).wrap()); }
-            Node::Quote(job) => {
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    let r = ui.max_rect();
-                    let _ = r;
-                    ui.label(RichText::new("│").color(p.accent));
-                    ui.add(egui::Label::new(WidgetText::LayoutJob(job.clone())).wrap());
-                });
-            }
-            Node::Rule => { ui.separator(); }
-            Node::Code { lang, text } => {
-                let _ = n;
-                egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(if lang.is_empty() { "text" } else { lang.as_str() }).small().color(p.dim));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::flat_button(ui, RichText::new(tr("Kopieren", "Copy")).small().color(p.dim)).clicked() {
-                                ui.ctx().copy_text(text.clone());
-                            }
-                        });
-                    });
-                    let (t, cut) = truncate_lines(text, 600, 60_000);
-                    ui.add(egui::Label::new(RichText::new(t).monospace()).wrap());
-                    if cut { ui.label(RichText::new(tr("… gekürzt (Kopieren übernimmt alles)", "… truncated (Copy takes everything)")).small().color(p.dim)); }
-                });
-            }
-        }
-        ui.add_space(6.0);
-    }
+    render_nodes(ui, &entry.nodes, p, idx);
 }
 
 /// Fehlertext der CLI/API bei erreichtem Nutzungslimit?
@@ -955,4 +748,5 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 005 - Begruessung mit echter lokaler Uhrzeit
 // change 006 - Limit-Fehler als ruhiger Hinweis statt roter Fehlerbox
 // change 007 - Plan-Bestaetigung mit gerendertem Markdown und drei Antworten, AskUserQuestion mit Options-Buttons und Freitext, Berechtigungskarte mit drei Optionen, Diff-Vorschau und Tastatur
+// change 009 - Markdown-Parser nach markdown.rs ausgelagert
 // change 008 - Subagent-Fortschritt unter Task-Karten, Bash-Ausgabe immer sichtbar, TodoWrite als Checkliste

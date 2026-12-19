@@ -8,7 +8,6 @@ anyhow = "1.0.105"
 dirs = "7.0.0"
 eframe = "0.38.1"
 egui = "0.38.1"
-egui_commonmark = "0.27.0"
 futures-util = "0.3.34"
 keyring = { version = "3", features = ["windows-native"] }
 regex = "1"
