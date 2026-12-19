@@ -20,6 +20,8 @@ pub struct PermissionView {
 #[derive(Clone, Debug)]
 pub enum ChatAction {
     Permission { id: String, allow: bool },
+    /// Eigene Nachricht (Block-Index) bearbeiten und ab dort neu senden.
+    Edit(usize),
     /// Erweiterte Antwort (Begründung, geänderter Input, „nicht mehr fragen“) und ggf. neuer Modus danach.
     Reply(crate::core::PermissionReply, Option<crate::core::PermissionMode>),
     /// Send this text (suggestion chip).
@@ -493,6 +495,20 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
                     ui.set_max_width(w * 0.82);
                     ui.add(egui::Label::new(RichText::new(text.as_str()).size(fs)).wrap());
                 });
+                // Aktionen links neben der Blase: Platz immer reserviert (feste Zeilenhöhe), sichtbar beim Überfahren
+                let row_hover = ui.ui_contains_pointer();
+                ui.add_space(4.0);
+                for (icon, tip, edit) in [(Icon::Pencil, tr("Bearbeiten und neu senden", "Edit and resend"), true), (Icon::Copy, tr("Kopieren", "Copy"), false)] {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                    if row_hover || resp.hovered() {
+                        if resp.hovered() { ui.painter().rect_filled(r, 6, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                        icons::paint(ui.painter(), icon, r.center(), 14.0, if resp.hovered() { p.text } else { p.dim });
+                        let resp = resp.on_hover_text(tip);
+                        if resp.clicked() {
+                            if edit { actions.push(ChatAction::Edit(idx)); } else { ui.ctx().copy_text(text.clone()); }
+                        }
+                    }
+                }
             });
         }
         Block::Assistant(text) => {
@@ -505,7 +521,7 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
                     if icons::button(ui, Icon::Copy, 24.0, tr("Antwort kopieren", "Copy answer")).clicked() {
                         ui.ctx().copy_text(text.clone());
                     }
-                    if idx + 1 == all.len() && icons::button(ui, Icon::Clock, 24.0, tr("Erneut senden", "Retry")).clicked() {
+                    if idx + 1 == all.len() && icons::button(ui, Icon::Retry, 24.0, tr("Antwort neu erzeugen", "Retry")).clicked() {
                         actions.push(ChatAction::Retry);
                     }
                 });
@@ -750,3 +766,4 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 007 - Plan-Bestaetigung mit gerendertem Markdown und drei Antworten, AskUserQuestion mit Options-Buttons und Freitext, Berechtigungskarte mit drei Optionen, Diff-Vorschau und Tastatur
 // change 009 - Markdown-Parser nach markdown.rs ausgelagert
 // change 008 - Subagent-Fortschritt unter Task-Karten, Bash-Ausgabe immer sichtbar, TodoWrite als Checkliste
+// change 010 - Bearbeiten-Stift und Kopieren an eigenen Nachrichten, Retry-Icon

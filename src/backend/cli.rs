@@ -201,6 +201,9 @@ pub fn parse_line(line: &str, st: &mut ParseState, out: &mut Vec<UiEvent>) {
     let ty = s(&v["type"]);
     // Subagent-Nachrichten (parent_tool_use_id gesetzt) nicht in den Hauptverlauf mischen.
     let parent = v.get("parent_tool_use_id").and_then(|p| p.as_str()).filter(|p| !p.is_empty());
+    if (ty == "assistant" || ty == "user") && parent.is_none() {
+        if let Some(u) = v["uuid"].as_str().filter(|u| !u.is_empty()) { out.push(UiEvent::MessageUuid(u.to_string())); }
+    }
     match ty {
         "system" => match s(&v["subtype"]) {
             "init" => {
@@ -408,6 +411,12 @@ pub fn build_args(cfg: &SessionConfig, resume: Option<&str>) -> Vec<String> {
     if let Some(id) = resume {
         a.push("--resume".into());
         a.push(id.to_string());
+        // Bearbeiten: nur bis zu dieser Nachricht übernehmen, als neue Session (Original bleibt erhalten)
+        if let Some(at) = cfg.resume_at.as_ref().filter(|a| !a.is_empty()) {
+            a.push("--resume-session-at".into());
+            a.push(at.clone());
+            a.push("--fork-session".into());
+        }
     }
     if let Some(p) = cfg.system_prompt_append.as_ref().filter(|p| !p.trim().is_empty()) {
         a.push("--append-system-prompt".into());
@@ -511,7 +520,8 @@ pub fn spawn(cfg: SessionConfig, ui_tx: EventTx, repaint: RepaintFn, rt: &tokio:
                 gen_id += 1;
                 st = ParseState::default();
                 match start(&cfg, session_id.as_deref(), gen_id, line_tx.clone()) {
-                    Ok(p) => { proc = Some(p); true }
+                    // resume_at gilt nur für den ersten Start; spätere Neustarts setzen die neue Session fort
+                    Ok(p) => { proc = Some(p); cfg.resume_at = None; true }
                     Err(e) => {
                         let hint = if e.kind() == std::io::ErrorKind::NotFound { " (is `claude` in PATH? Set the path in Settings)" } else { "" };
                         emit(UiEvent::Error(format!("claude could not be started: {e}{hint}")));
@@ -898,6 +908,14 @@ mod tests {
         cfg.disallowed_tools = vec!["Write".into(), "Edit".into()];
         let a = build_args(&cfg, Some("sid"));
         assert!(a.windows(2).any(|w| w == ["--resume", "sid"]));
+        assert!(!a.iter().any(|x| x == "--fork-session"));
+        let mut c2 = cfg.clone();
+        c2.resume_at = Some("u1".into());
+        let a2 = build_args(&c2, Some("sid"));
+        assert!(a2.windows(2).any(|w| w == ["--resume-session-at", "u1"]));
+        assert!(a2.iter().any(|x| x == "--fork-session"));
+        // ohne resume kein resume-session-at
+        assert!(!build_args(&c2, None).iter().any(|x| x == "--resume-session-at"));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(a.windows(2).any(|w| w == ["--append-system-prompt", "x"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
@@ -910,3 +928,4 @@ mod tests {
 // change 001 - CLI-Backend: spawn, Actor-Loop, stream-json Parser, Permission-Protokoll, Tests
 // change 002 - Test an chat_only angepasst
 // change 003 - Control-Protokoll: initialize, interrupt ohne Prozess-Kill, set_model, set_permission_mode, set_max_thinking_tokens, get_usage - rate_limit_event, Kontext aus message_start, Subagent-Tools, compact_boundary, Roh-Log KATANA_LOG_RAW, erweiterte Permission-Antworten, Bilder, Effort und disallowedTools, CLI-Pfad aus den Einstellungen
+// change 004 - MessageUuid aus assistant- und user-Zeilen, --resume-session-at mit --fork-session fuer Nachricht bearbeiten

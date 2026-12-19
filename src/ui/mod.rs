@@ -12,4 +12,5 @@ pub mod commands;
 pub mod toast;
 pub mod usage;
 pub mod markdown;
+pub mod attach;
 pub mod win_fix;

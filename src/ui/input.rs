@@ -33,6 +33,11 @@ pub struct InputState {
     hist_pos: Option<usize>,
     /// Angeheftete Todo-Liste zugeklappt.
     todo_collapsed: bool,
+    /// Bild-Anhänge der nächsten Nachricht.
+    pub attachments: Vec<super::attach::Attachment>,
+    paste_n: usize,
+    /// Fehler beim Einfügen/Laden eines Bildes (für einen Toast).
+    pub attach_error: Option<String>,
 }
 
 impl InputState {
@@ -59,6 +64,8 @@ pub enum InputAction {
     AddDir,
     /// Wartende Nachricht entfernen.
     RemoveQueued(usize),
+    /// Bearbeiten einer früheren Nachricht abbrechen.
+    CancelEdit,
 }
 
 /// Farbe des Modus-Chips (wie in Claude Code: neutral, grün, blau, violett, rot).
@@ -201,6 +208,8 @@ pub struct InputInfo<'a> {
     pub queued: &'a [String],
     /// Letzte Todo-Liste (TodoWrite-Input), solange noch etwas offen ist.
     pub todos: Option<&'a serde_json::Value>,
+    /// Es wird gerade eine frühere Nachricht bearbeitet.
+    pub editing: bool,
 }
 
 /// Kontextfenster eines Modells (Tokens).
@@ -465,6 +474,50 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         });
         ui.add_space(6.0);
     }
+    // ---- Bearbeiten-Hinweis ----
+    if info.editing {
+        ui.horizontal(|ui| {
+            icons::paint(ui.painter(), Icon::Pencil, ui.cursor().min + vec2(8.0, 9.0), 13.0, p.accent);
+            ui.add_space(18.0);
+            ui.label(RichText::new(t("Frühere Nachricht bearbeiten – der Verlauf ab dort wird ersetzt", "Editing an earlier message – the conversation from there is replaced")).size(12.0).color(p.accent));
+            if ui.small_button(t("Abbrechen", "Cancel")).clicked() { actions.push(InputAction::CancelEdit); }
+        });
+        ui.add_space(4.0);
+    }
+    // ---- Bild einfügen (Strg+V mit Bild in der Zwischenablage) ----
+    let pasted: Vec<std::sync::Arc<egui::ColorImage>> = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None }).collect());
+    for img in pasted {
+        st.paste_n += 1;
+        match super::attach::from_color_image(ui.ctx(), &img, st.paste_n) {
+            Ok(a) => { st.attachments.push(a); st.focus_next = true; }
+            Err(e) => st.attach_error = Some(e),
+        }
+    }
+    // ---- Anhänge als Kacheln ----
+    if !st.attachments.is_empty() {
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            for (n, a) in st.attachments.iter().enumerate() {
+                egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(6).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = &a.thumb {
+                            let s = tex.size_vec2();
+                            let k = 44.0 / s.x.max(s.y).max(1.0);
+                            ui.add(egui::Image::new((tex.id(), s * k)).corner_radius(6)).on_hover_ui(|ui| { ui.add(egui::Image::new((tex.id(), s * (240.0 / s.x.max(s.y).max(1.0))))); });
+                        }
+                        ui.vertical(|ui| {
+                            let short: String = a.name.chars().take(22).collect();
+                            ui.label(RichText::new(short).size(12.0));
+                            ui.label(RichText::new(format!("{}×{} · {}", a.size.0, a.size.1, super::attach::human_size(a.bytes))).size(10.5).color(p.dim));
+                        });
+                        if ui.small_button("✕").on_hover_text(t("Entfernen", "Remove")).clicked() { remove = Some(n); }
+                    });
+                });
+            }
+        });
+        if let Some(n) = remove { st.attachments.remove(n); }
+        ui.add_space(4.0);
+    }
     // ---- Wartende Nachrichten ----
     for (i, q) in info.queued.iter().enumerate() {
         ui.horizontal(|ui| {
@@ -511,7 +564,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             // „+“-Menü: Anhänge, Slash-Befehle, Modus, Ordner
-            let plus = icons::button(ui, Icon::Plus, 26.0, t("Hinzufügen …", "Add …"));
+            let plus = icons::button(ui, Icon::Plus, 26.0, t("Hinzufügen … (Bilder auch per Strg+V oder Ziehen)", "Add … (images also via Ctrl+V or drag & drop)"));
             egui::Popup::menu(&plus).width(240.0).show(|ui| {
                 if ui.button(t("📎  Datei oder Bild anhängen …", "📎  Attach file or image …")).clicked() { actions.push(InputAction::AttachFile); ui.close(); }
                 if !info.chat_only && ui.button(t("📁  Ordner hinzufügen …", "📁  Add folder …")).clicked() { actions.push(InputAction::AddDir); ui.close(); }
@@ -587,7 +640,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         st.text.clear();
         st.dismissed = None;
         st.hist_pos = None;
-        if !tx.is_empty() { st.remember(&tx); actions.push(InputAction::Send(tx)); }
+        if !tx.is_empty() || !st.attachments.is_empty() { st.remember(&tx); actions.push(InputAction::Send(tx)); }
     }
     actions
 }
@@ -627,3 +680,4 @@ mod walk_tests {
 // change 003 - Limit-Banner ueber dem Composer, Senden bei erreichtem Limit gesperrt, Nutzungsring, Kontextfenster je Modell
 // change 004 - Modell-Popup mit Suche, weiteren Modellen, Denkaufwand und Verbindung - Modus-Popup farbig mit Ziffernwahl - Plus-Menue - Modus-Hinweis unter dem Composer
 // change 005 - Angeheftete Todo-Liste, Warteschlange fuer Nachrichten waehrend Claude arbeitet, Prompt-Verlauf mit Pfeiltasten
+// change 006 - Bild-Anhaenge mit Vorschau-Kacheln, Einfuegen per Strg+V, Hinweis beim Bearbeiten einer frueheren Nachricht

@@ -69,7 +69,7 @@ pub fn new_record(cfg: SessionConfig) -> SessionRecord {
         blocks: Vec::new(),
         created_unix: t,
         updated_unix: t,
-        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0,
+        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids: vec![],
     }
 }
 
@@ -198,7 +198,7 @@ impl SessionRecord {
             blocks: self.blocks.iter().find(|b| matches!(b, Block::User(_))).cloned().into_iter().collect(),
             created_unix: 0,
             updated_unix: 0,
-            total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0,
+            total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids: vec![],
         }
     }
 }
@@ -307,6 +307,8 @@ pub fn import_cli(id: &str) -> anyhow::Result<SessionRecord> {
     let (mut blocks, mut cwd, mut model) = (Vec::<Block>::new(), None::<PathBuf>, String::new());
     let mut pending: HashMap<String, usize> = HashMap::new(); // tool_use id -> Index in blocks
     let (mut first_ts, mut last_ts) = (None::<u64>, None::<u64>);
+    let mut turn_uuids: Vec<(usize, String)> = vec![];
+    let mut last_uuid: Option<String> = None;
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
         if let Some(ts) = v.get("timestamp").and_then(|t| t.as_str()).and_then(parse_iso) {
@@ -335,9 +337,14 @@ pub fn import_cli(id: &str) -> anyhow::Result<SessionRecord> {
                     }
                 }
                 let t = user_text(content);
-                if is_real_user_text(&t) { blocks.push(Block::User(t)); }
+                if is_real_user_text(&t) {
+                    if let Some(u) = &last_uuid { turn_uuids.push((blocks.len(), u.clone())); }
+                    blocks.push(Block::User(t));
+                }
+                if let Some(u) = v.get("uuid").and_then(|u| u.as_str()) { last_uuid = Some(u.to_string()); }
             }
             Some("assistant") => {
+                if let Some(u) = v.get("uuid").and_then(|u| u.as_str()) { last_uuid = Some(u.to_string()); }
                 if let Some(m) = v.get("message").and_then(|m| m.get("model")).and_then(|m| m.as_str()) {
                     if !m.starts_with('<') { model = m.to_string(); }
                 }
@@ -381,7 +388,7 @@ pub fn import_cli(id: &str) -> anyhow::Result<SessionRecord> {
         blocks,
         created_unix: first_ts.unwrap_or(mtime),
         updated_unix: last_ts.unwrap_or(mtime),
-        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0,
+        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids,
     };
     auto_title(&mut rec);
     Ok(rec)
@@ -466,3 +473,4 @@ mod tests {
 // change 001 - Store fuer Sessions (atomar, Meta-Index, lazy), Gruppierung, Auto-Titel, CLI-Import
 // change 002 - Token-Zaehler und chat_only im Index
 // change 003 - CLI-Session-ID im Index, merge_cli fuer die Seitenleiste, abgebrochene Anfragen nicht als Titel
+// change 004 - Turn-uuids beim CLI-Import merken - fuer Nachricht bearbeiten

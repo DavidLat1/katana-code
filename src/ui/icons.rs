@@ -2,7 +2,7 @@
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal }
+pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal, Pencil, Paperclip, Retry }
 
 pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
     let s = size / 16.0; // design grid: 16x16
@@ -87,6 +87,20 @@ pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
             p.add(Shape::line(vec![at(3.0, 4.5), at(7.0, 8.0), at(3.0, 11.5)], st));
             p.line_segment([at(8.5, 12.0), at(13.0, 12.0)], st);
         }
+        Icon::Pencil => {
+            p.add(Shape::line(vec![at(3.0, 13.0), at(3.5, 10.5), at(10.5, 3.5), at(12.5, 5.5), at(5.5, 12.5), at(3.0, 13.0)], st));
+            p.line_segment([at(9.0, 5.0), at(11.0, 7.0)], st);
+        }
+        Icon::Paperclip => {
+            p.add(Shape::line(vec![at(10.5, 5.0), at(5.5, 10.0), at(5.5, 11.5), at(7.0, 12.0), at(12.5, 6.5), at(12.5, 4.0), at(10.5, 2.8), at(9.0, 3.2), at(3.5, 8.8), at(3.2, 11.5), at(4.5, 13.2), at(7.5, 13.5), at(12.0, 9.0)], st));
+        }
+        Icon::Retry => {
+            let pts: Vec<Pos2> = (0..=14).map(|i| { let a = -0.6 + i as f32 * (4.6 / 14.0); at(8.0 + 4.8 * a.cos(), 8.0 + 4.8 * a.sin()) }).collect();
+            let last = *pts.last().unwrap();
+            p.add(Shape::line(pts, st));
+            let _ = last;
+            p.add(Shape::line(vec![at(9.6, 1.6), at(12.2, 3.6), at(9.6, 5.6)], st));
+        }
     }
 }
 
@@ -101,3 +115,4 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, tip: &str) -> egui::Resp
 
 // change 001 - icons.rs: eigene Vektor-Icons statt unzuverlaessiger Font-Glyphen
 // change 002 - ArrowDown
+// change 003 - Icons Stift, Bueroklammer, Erneut

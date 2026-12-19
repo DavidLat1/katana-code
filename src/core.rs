@@ -112,6 +112,10 @@ pub struct SessionConfig {
     pub permission_mode: PermissionMode,
     pub system_prompt_append: Option<String>,
     pub resume_id: Option<String>, // CLI: --resume <id>
+    /// CLI: nur bis zu dieser Nachricht (uuid) fortsetzen, als neue Session
+    /// (`--resume-session-at` + `--fork-session`). Gilt nur für den nächsten Start, wird nicht gespeichert.
+    #[serde(default, skip_serializing)]
+    pub resume_at: Option<String>,
     /// Chat mode: general conversation outside a project (read-only, no edits).
     #[serde(default)]
     pub chat_only: bool,
@@ -128,7 +132,7 @@ pub struct SessionConfig {
 
 impl SessionConfig {
     pub fn new(backend: BackendKind, model: String, cwd: PathBuf, permission_mode: PermissionMode) -> Self {
-        SessionConfig { backend, model, cwd, permission_mode, system_prompt_append: None, resume_id: None, chat_only: false, effort: None, disallowed_tools: vec![], extra_dirs: vec![] }
+        SessionConfig { backend, model, cwd, permission_mode, system_prompt_append: None, resume_id: None, resume_at: None, chat_only: false, effort: None, disallowed_tools: vec![], extra_dirs: vec![] }
     }
 }
 
@@ -165,6 +169,8 @@ pub enum UiEvent {
     Compacted { pre_tokens: u64 },
     /// API-Retry, z.B. wartet auf Limit-Reset.
     Retrying { attempt: u32, delay_ms: u64, error: String },
+    /// uuid einer Nachricht im CLI-Verlauf (zum späteren Neuansetzen beim Bearbeiten).
+    MessageUuid(String),
 }
 
 /// Befehle UI -> Backend.
@@ -227,6 +233,10 @@ pub struct SessionRecord {
     /// Input tokens of the last turn = current context size.
     #[serde(default)]
     pub last_context: u64,
+    /// Turn-Enden im CLI-Verlauf: (Anzahl Blöcke an dieser Stelle, uuid der letzten Nachricht).
+    #[serde(default)]
+    pub turn_uuids: Vec<(usize, String)>,
 }
 // change 001 - SessionConfig chat_only und Token-Zaehler in SessionRecord
 // change 002 - Control-Protokoll: PermissionMode Auto und DontAsk, RateLimitInfo, ModelInfo, CommandInfo, PermissionReply, neue UiEvents und BackendCmds
+// change 003 - resume_at fuer Bearbeiten ab einer Nachricht, MessageUuid-Event, turn_uuids im SessionRecord

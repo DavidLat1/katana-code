@@ -67,12 +67,16 @@ struct Live {
     subs: std::collections::HashMap<String, Vec<(String, serde_json::Value)>>,
     /// Nachrichten, die nach dem aktuellen Turn gesendet werden.
     queue: Vec<String>,
+    /// uuid der letzten CLI-Nachricht im laufenden Turn.
+    last_uuid: Option<String>,
+    /// Block-Index der eigenen Nachricht, die gerade bearbeitet wird.
+    editing: Option<usize>,
 }
 
 impl Live {
     fn new(rec: SessionRecord) -> Live {
         let (tx, rx) = channel();
-        Live { rec, rx: Some(rx), tx, handle: None, running: false, perms: Default::default(), slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default(), queue: vec![] }
+        Live { rec, rx: Some(rx), tx, handle: None, running: false, perms: Default::default(), slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default(), queue: vec![], last_uuid: None, editing: None }
     }
     fn send_cmd(&self, c: BackendCmd) -> bool { self.handle.as_ref().is_some_and(|h| h.cmd_tx.send(c).is_ok()) }
 }
@@ -372,11 +376,24 @@ impl App {
             };
             if self.run_command(idx, &name, &args, &text) { return; }
         }
-        self.send_raw(idx, text.clone(), text);
+        self.send_raw(idx, text.clone(), text, vec![]);
     }
 
-    /// Shows `display` as the user's message and sends `prompt` to the backend.
-    fn send_raw(&mut self, idx: usize, display: String, prompt: String) {
+    /// Nachricht mit Bild-Anhängen senden (Anzeige: Text plus 📎-Zeilen).
+    fn send_with(&mut self, idx: usize, text: String, atts: Vec<ui::attach::Attachment>) {
+        if atts.is_empty() { self.send(text); return; }
+        let (display, images) = Self::with_images(&text, atts);
+        self.send_raw(idx, display, text, images);
+    }
+
+    fn with_images(text: &str, atts: Vec<ui::attach::Attachment>) -> (String, Vec<(String, String)>) {
+        let mut display = text.to_string();
+        for a in &atts { if !display.is_empty() { display.push('\n'); } display.push_str(&format!("📎 {}", a.name)); }
+        (display, atts.into_iter().map(|a| (a.media, a.data)).collect())
+    }
+
+    /// Shows `display` as the user's message and sends `prompt` (plus images) to the backend.
+    fn send_raw(&mut self, idx: usize, display: String, prompt: String, images: Vec<(String, String)>) {
         if self.live[idx].handle.is_none() {
             if let Err(e) = self.start_backend(idx) { self.live[idx].rec.blocks.push(Block::Error(e)); return; }
         }
@@ -385,7 +402,42 @@ impl App {
         crate::store::sessions::auto_title(&mut l.rec);
         l.rec.updated_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         l.running = true; l.dirty = true;
-        if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::UserMessage(prompt)); }
+        let cmd = if images.is_empty() { BackendCmd::UserMessage(prompt) } else { BackendCmd::UserMessageWithImages { text: prompt, images } };
+        if let Some(h) = &l.handle { let _ = h.cmd_tx.send(cmd); }
+    }
+
+    /// Ab Block `at` (eigene Nachricht) neu ansetzen: Verlauf ab dort verwerfen und `text` senden.
+    /// CLI mit bekannter Stelle: neue Session bis zur Nachricht davor (`--resume-session-at` + `--fork-session`),
+    /// das Original bleibt erhalten. Sonst (API, alte Sessions): frische Session, bisheriger Verlauf als Kontext.
+    fn resend_from(&mut self, idx: usize, at: usize, text: String, atts: Vec<ui::attach::Attachment>) {
+        self.restart(idx);
+        let l = &mut self.live[idx];
+        let at = at.min(l.rec.blocks.len());
+        let earlier: Vec<Block> = l.rec.blocks[..at].to_vec();
+        let has_history = earlier.iter().any(|b| matches!(b, Block::User(_)));
+        let uuid = l.rec.turn_uuids.iter().filter(|(n, _)| *n <= at).max_by_key(|(n, _)| *n).map(|(_, u)| u.clone());
+        l.rec.blocks.truncate(at);
+        l.rec.turn_uuids.retain(|(n, _)| *n <= at);
+        l.rec.last_context = 0;
+        l.subs.clear();
+        l.last_uuid = None;
+        l.editing = None;
+        l.dirty = true;
+        // resume_id würde sonst die (alte) Session erzwingen; Quelle ist cli_session_id
+        l.rec.cfg.resume_id = None;
+        let mut prompt = text.clone();
+        if !has_history {
+            l.rec.cli_session_id = None;
+        } else if l.rec.cfg.backend == BackendKind::Cli && uuid.is_some() && l.rec.cli_session_id.is_some() {
+            l.rec.cfg.resume_at = uuid;
+        } else {
+            l.rec.cli_session_id = None;
+            prompt = format!("{}\n\n{}", transcript(&earlier), text);
+        }
+        self.chat.reset();
+        let (display, images) = Self::with_images(&text, atts);
+        self.send_raw(idx, display, prompt, images);
+        self.live[idx].rec.cfg.resume_at = None;
     }
 
     /// Modell wechseln: ohne Neustart per Control-Request; ohne laufendes Backend wirkt es beim nächsten Start.
@@ -546,7 +598,7 @@ impl App {
                 if chat_only { self.toasts.error(&ctx, t("Dieser Befehl braucht ein Projekt (Code-Modus).", "This command needs a project (Code mode).")); return true; }
                 let mut pr = commands::prompt_for(n).unwrap_or_default().to_string();
                 if !args.is_empty() { pr.push_str(&format!("\n\nAdditional instructions: {args}")); }
-                self.send_raw(idx, raw.to_string(), pr);
+                self.send_raw(idx, raw.to_string(), pr, vec![]);
             }
             _ => {
                 if is_cli { return false; } // custom CLI commands (skills, plugins) are handled by claude itself
@@ -560,13 +612,25 @@ impl App {
     fn attach_file(&mut self, idx: usize) {
         let cwd = self.live[idx].rec.cfg.cwd.clone();
         if let Some(files) = rfd::FileDialog::new().set_directory(&cwd).pick_files() {
-            for f in files {
-                let shown = f.strip_prefix(&cwd).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| f.display().to_string());
-                if !self.input.text.is_empty() && !self.input.text.ends_with(' ') { self.input.text.push(' '); }
-                self.input.text.push_str(&format!("@{shown} "));
-            }
-            self.input.focus_next = true;
+            self.add_files(files, &cwd);
         }
+    }
+
+    /// Bilder werden echte Anhänge, andere Dateien @-Erwähnungen.
+    fn add_files(&mut self, files: Vec<std::path::PathBuf>, cwd: &std::path::Path) {
+        for f in files {
+            if ui::attach::is_image(&f) {
+                match ui::attach::from_path(&self.ctx, &f) {
+                    Ok(a) => self.input.attachments.push(a),
+                    Err(e) => { let ctx = self.ctx.clone(); self.toasts.error(&ctx, e); }
+                }
+                continue;
+            }
+            let shown = f.strip_prefix(cwd).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| f.display().to_string());
+            if !self.input.text.is_empty() && !self.input.text.ends_with(' ') { self.input.text.push(' '); }
+            self.input.text.push_str(&format!("@{shown} "));
+        }
+        self.input.focus_next = true;
     }
 
     /// Laufende Antwort abbrechen: Turn per interrupt beenden, offene Rückfragen verwerfen.
@@ -626,7 +690,13 @@ impl App {
                         }
                     }
                     UiEvent::PermissionRequest { id, tool, input } => l.perms.push_back(chat::PermissionView { id, tool, input }),
+                    UiEvent::MessageUuid(u) => l.last_uuid = Some(u),
                     UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, .. } => {
+                        if let Some(u) = l.last_uuid.take() {
+                            let n = l.rec.blocks.len();
+                            l.rec.turn_uuids.retain(|(k, _)| *k != n);
+                            l.rec.turn_uuids.push((n, u));
+                        }
                         l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); notify = true; l.note = None; l.perms.clear();
                         l.rec.tokens_in += input_tokens; l.rec.tokens_out += output_tokens; l.rec.turns += 1;
                         if l.rec.last_context == 0 { l.rec.last_context = input_tokens; }
@@ -926,7 +996,7 @@ impl eframe::App for App {
                 sidebar::View::Chat => {
                     let l = &self.live[idx];
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
-                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks) };
+                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks), editing: l.editing.is_some() };
                         // same column as the chat (centered, max 780) instead of the full width
                         let avail = ui.available_width();
                         let w = (avail - 40.0).clamp(200.0, 780.0).round();
@@ -964,23 +1034,42 @@ impl eframe::App for App {
                 // a suggestion ending in a space is a sentence starter: put it in the composer
                 chat::ChatAction::Suggest(tx) => if tx.ends_with(' ') { self.input.text = tx; self.input.focus_next = true; } else { self.send(tx); },
                 chat::ChatAction::Retry => {
-                    // Retry ersetzt die letzte Antwort: alles ab der letzten eigenen Nachricht entfernen und neu senden
-                    let l = &mut self.live[idx];
+                    // Retry ersetzt die letzte Antwort – auch im Gedächtnis der CLI (neu ansetzen vor der letzten Nachricht)
+                    let l = &self.live[idx];
                     if !l.running {
                         if let Some(pos) = l.rec.blocks.iter().rposition(|b| matches!(b, Block::User(_))) {
                             if let Block::User(u) = l.rec.blocks[pos].clone() {
-                                l.rec.blocks.truncate(pos); l.dirty = true;
-                                self.chat.reset();
-                                self.send_raw(idx, u.clone(), u);
+                                let text = u.lines().filter(|x| !x.starts_with("📎 ")).collect::<Vec<_>>().join("\n");
+                                self.resend_from(idx, pos, text, vec![]);
                             }
                         }
+                    }
+                }
+                chat::ChatAction::Edit(i) => {
+                    if let Some(Block::User(u)) = self.live[idx].rec.blocks.get(i).cloned() {
+                        self.input.text = u.lines().filter(|x| !x.starts_with("📎 ")).collect::<Vec<_>>().join("\n");
+                        self.input.focus_next = true;
+                        self.live[idx].editing = Some(i);
                     }
                 }
             }
         }
         for a in input_actions {
             match a {
-                input::InputAction::Send(tx) => self.send(tx),
+                input::InputAction::Send(tx) => {
+                    let atts = std::mem::take(&mut self.input.attachments);
+                    if let Some(at) = self.live[idx].editing.take() {
+                        self.resend_from(idx, at, tx, atts);
+                    } else if self.live[idx].running && !atts.is_empty() {
+                        // Bilder lassen sich nicht einreihen: zurück in den Composer
+                        self.input.text = tx;
+                        self.input.attachments = atts;
+                        self.toasts.info(ui.ctx(), t("Bilder können nach dieser Antwort gesendet werden.", "Images can be sent after this answer."));
+                    } else {
+                        self.send_with(idx, tx, atts);
+                    }
+                }
+                input::InputAction::CancelEdit => { self.live[idx].editing = None; self.input.text.clear(); }
                 input::InputAction::Stop => self.stop(idx),
                 input::InputAction::SetModel(m) => self.set_model(idx, m),
                 input::InputAction::SetEffort(e) => self.set_effort(idx, e),
@@ -1029,14 +1118,10 @@ impl eframe::App for App {
         }
         if !dropped.is_empty() {
             let cwd = self.cwd();
-            for f in dropped {
-                let shown = f.strip_prefix(&cwd).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| f.display().to_string());
-                if !self.input.text.is_empty() && !self.input.text.ends_with(' ') { self.input.text.push(' '); }
-                self.input.text.push_str(&format!("@{shown} "));
-            }
+            self.add_files(dropped, &cwd);
             self.side.view = sidebar::View::Chat;
-            self.input.focus_next = true;
         }
+        if let Some(e) = self.input.attach_error.take() { self.toasts.error(ui.ctx(), e); }
 
         // ---- Window title + taskbar attention ----
         let wt = format!("{} – Katana Code", title);
@@ -1069,7 +1154,7 @@ impl eframe::App for App {
                         Err(e) => self.toasts.error(ui.ctx(), format!("{}: {e}", t("Fehler", "Error"))),
                     },
                     commands::ModalAction::RefreshUsage => { self.last_usage_query = std::time::Instant::now() - std::time::Duration::from_secs(600); self.poll_usage(); }
-                    commands::ModalAction::CliContext => self.send_raw(idx, "/context".into(), "/context".into()),
+                    commands::ModalAction::CliContext => self.send_raw(idx, "/context".into(), "/context".into(), vec![]),
                 }
             }
         }
@@ -1084,6 +1169,26 @@ impl eframe::App for App {
         }
         let _ = self.settings.save();
     }
+}
+
+/// Bisheriger Verlauf als Text (Fallback, wenn die CLI nicht an der Stelle neu ansetzen kann).
+/// Hält die letzten ~40 000 Zeichen; Werkzeugaufrufe nur als kurze Zeile.
+fn transcript(blocks: &[Block]) -> String {
+    let mut parts: Vec<String> = vec![];
+    for b in blocks {
+        match b {
+            Block::User(t) => parts.push(format!("User: {t}")),
+            Block::Assistant(t) => parts.push(format!("Assistant: {t}")),
+            Block::Tool { name, .. } => parts.push(format!("(Assistant used tool {name})")),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    for p in parts.iter().rev() {
+        if out.len() + p.len() > 40_000 { break; }
+        out = if out.is_empty() { p.clone() } else { format!("{p}\n\n{out}") };
+    }
+    format!("<earlier_conversation>\nThis conversation was edited. Earlier messages, for context:\n\n{out}\n</earlier_conversation>")
 }
 
 // change 001 - Grundgeruest: eframe 0.38 Trait-Methode ui statt update
@@ -1107,3 +1212,4 @@ impl eframe::App for App {
 // change 018 - Modell- und Modus-Popup im Composer, Strg+Shift+I E M, Shift+Tab rotiert den Modus, /effort, /mode, Plus-Menue mit Anhang und Ordner
 // change 019 - Rueckfrage-Karten: Plan bestaetigen setzt den Modus, AskUserQuestion, drei Optionen mit Tastatur, Esc lehnt ab statt zu stoppen
 // change 020 - Nachrichten-Warteschlange waehrend einer Antwort, angeheftete Todo-Liste, Subagent-Fortschritt
+// change 021 - Bilder anhaengen per Dialog, Ziehen und Strg+V, Nachricht bearbeiten und Retry setzen die CLI per resume-session-at und fork-session an der richtigen Stelle neu an
