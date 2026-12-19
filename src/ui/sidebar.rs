@@ -148,7 +148,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
     let mut actions = Vec::new();
 
     // ---- Footer (always visible) ----
-    egui::Panel::bottom("sb_footer").frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 8 })).resizable(false).show(ui, |ui| {
+    egui::Panel::bottom("sb_footer").frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 8 })).resizable(false).show_separator_line(false).show(ui, |ui| {
         let top = ui.max_rect().min.y;
         ui.painter().hline(ui.max_rect().x_range(), top - 1.0, Stroke::new(1.0, p.border));
         if inp.code_mode && nav_row(ui, Icon::Branch, "Git", st.view == View::Git, false).clicked() {
@@ -440,3 +440,4 @@ mod tests {
 // change 004 - Sessionsuche: Enter und Pfeiltasten werden vor dem Textfeld abgefangen - Enter oeffnet den Treffer
 // change 005 - Footer: Nutzungsring mit 5-h- und Wochenlimit statt Token-Summe, Popover mit allen Limits
 // change 006 - Datumsgruppen Heute Gestern 7 und 30 Tage Aelter, Anheften, Archiv, klickbares Drei-Punkte-Menue
+// change 007 - Footer: nur noch eine Trennlinie - Panel-Separator abgeschaltet
