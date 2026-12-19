@@ -56,6 +56,10 @@ pub enum InputAction {
     OpenContext,
     SetBackend(BackendKind),
     SetModel(String),
+    /// Modell eines anderen Anbieters: (Anbieter-ID, Modell).
+    SetProviderModel(String, String),
+    LoadProviderModels(String),
+    OpenProviders,
     SetEffort(Option<String>),
     SetMode(PermissionMode),
     /// Datei über den Dialog anhängen.
@@ -123,6 +127,9 @@ fn model_menu(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo, actions:
     let cur = if info.model.is_empty() { "default" } else { info.model };
     let matches = |e: &(String, String, String, bool)| q.is_empty() || e.0.to_lowercase().contains(&q) || e.1.to_lowercase().contains(&q) || e.2.to_lowercase().contains(&q);
     let mut close = false;
+    let other = match info.backend { BackendKind::OpenAi { provider } => Some(provider.as_str()), _ => None };
+    let cur = if other.is_some() { "\u{0}" } else { cur };
+    if !info.providers.is_empty() { ui.label(RichText::new("Claude").size(11.5).color(p.dim)); }
     for e in entries.iter().filter(|e| !e.3 && matches(e)) {
         if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
     }
@@ -134,6 +141,38 @@ fn model_menu(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo, actions:
                 if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
             }
         });
+    }
+    // Andere Anbieter: je eine Gruppe mit ihren Modellen
+    for id in info.providers {
+        let name = crate::providers::name(id);
+        let models = info.provider_models.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let hits: Vec<&String> = models.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q) || name.to_lowercase().contains(&q)).collect();
+        if !q.is_empty() && hits.is_empty() { continue; }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).size(11.5).color(p.dim));
+            if ui.add(egui::Button::new(RichText::new("↻").size(11.0).color(p.dim)).frame(false)).on_hover_text(t("Modelle neu laden", "Reload models")).clicked() {
+                actions.push(InputAction::LoadProviderModels(id.clone()));
+            }
+        });
+        if models.is_empty() {
+            if menu_entry(ui, t("Modelle laden …", "Load models …"), "", false, Some(p.accent), true) { actions.push(InputAction::LoadProviderModels(id.clone())); }
+            continue;
+        }
+        let limit = if q.is_empty() { 6 } else { 40 };
+        for m in hits.iter().take(limit) {
+            let sel = other == Some(id.as_str()) && info.model == m.as_str();
+            if menu_entry(ui, short_model(m), if m.contains('/') { m } else { "" }, sel, None, true) {
+                actions.push(InputAction::SetProviderModel(id.clone(), (*m).clone())); close = true;
+            }
+        }
+        if hits.len() > limit {
+            ui.label(RichText::new(format!("{} {} – {}", hits.len() - limit, t("weitere", "more"), t("Suche nutzen", "use search"))).size(11.0).color(p.dim));
+        }
+    }
+    ui.add_space(2.0);
+    if ui.add(egui::Button::new(RichText::new(t("Anbieter hinzufügen …", "Add provider …")).size(12.0).color(p.accent)).frame(false)).clicked() {
+        actions.push(InputAction::OpenProviders); close = true;
     }
     ui.separator();
     ui.label(RichText::new(t("Denkaufwand  (Strg+Shift+E)", "Effort  (Ctrl+Shift+E)")).size(11.5).color(p.dim));
@@ -183,7 +222,14 @@ fn mode_menu(ui: &mut egui::Ui, info: &InputInfo, actions: &mut Vec<InputAction>
     if let Some(m) = picked { actions.push(InputAction::SetMode(m)); ui.close(); }
 }
 
+/// Kurzname eines Anbieter-Modells (Teil nach dem letzten `/`).
+pub fn short_model(m: &str) -> &str { m.rsplit('/').next().unwrap_or(m) }
+
 pub fn model_display_info(info: &InputInfo) -> String {
+    if let BackendKind::OpenAi { provider } = info.backend {
+        let short = crate::providers::get(provider).map_or("API", |p| p.short);
+        return format!("{short} · {}", short_model(info.model));
+    }
     let m = if info.model.is_empty() || info.model == "default" { "default" } else { info.model };
     let base = model_display(m, info.models);
     // bei "Standard" das tatsächliche Modell zeigen
@@ -214,6 +260,9 @@ pub struct InputInfo<'a> {
     pub editing: bool,
     /// Git: Branch und Anzahl geänderter Dateien.
     pub git: Option<(&'a str, usize)>,
+    /// Eingerichtete Anbieter (IDs) und ihre zwischengespeicherten Modelllisten.
+    pub providers: &'a [String],
+    pub provider_models: &'a std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Kontextfenster eines Modells (Tokens).
@@ -716,3 +765,4 @@ mod walk_tests {
 // change 005 - Angeheftete Todo-Liste, Warteschlange fuer Nachrichten waehrend Claude arbeitet, Prompt-Verlauf mit Pfeiltasten
 // change 006 - Bild-Anhaenge mit Vorschau-Kacheln, Einfuegen per Strg+V, Hinweis beim Bearbeiten einer frueheren Nachricht
 // change 007 - Branch und Aenderungen unter dem Composer, Dateien-Knopf, Dateiliste fuer den Dateibaum
+// change 008 - Modell-Menue mit Gruppen fuer andere Anbieter, Modelle laden, Chip mit Anbieter-Kuerzel

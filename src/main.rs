@@ -109,6 +109,8 @@ enum GitMsg {
     CliVersion(Result<String, String>),
     /// Automatisch erzeugter Titel: lokale Session-ID, Titel.
     Title(String, String),
+    /// Modellliste eines Anbieters (auch Ergebnis von „Verbindung testen“).
+    ProviderModels(String, Result<Vec<String>, String>),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -123,6 +125,8 @@ struct App {
     chat: chat::ChatState,
     input: input::InputState,
     set_view: settings_view::SettingsState,
+    /// Eingerichtete andere Anbieter (IDs).
+    provider_ready: Vec<String>,
     git: git_panel::GitViewState,
     /// Rechte Seitenleiste (Änderungen, Dateien) und schneller Git-Stand.
     panel: ui::side_panel::PanelState,
@@ -173,7 +177,7 @@ impl App {
         let mut app = App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
-            set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
+            set_view: Default::default(), provider_ready: vec![], git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             panel: Default::default(), palette: Default::default(), notices: vec![], last_dark: dark_for(settings.theme, &cc.egui_ctx), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
@@ -183,6 +187,7 @@ impl App {
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
         app.check_cli();
+        app.refresh_providers();
         app.switch_context();
         app
     }
@@ -532,7 +537,49 @@ impl App {
     }
 
     /// Modell wechseln: ohne Neustart per Control-Request; ohne laufendes Backend wirkt es beim nächsten Start.
+    /// Eingerichtete Anbieter neu ermitteln (nach Key-Änderungen).
+    fn refresh_providers(&mut self) {
+        self.provider_ready = providers::ALL.iter().map(|p| p.id).filter(|id| providers::configured(id, &self.settings.custom_provider_url)).map(String::from).collect();
+        self.set_view.provider_src.clear();
+    }
+
+    /// Modellliste eines Anbieters im Hintergrund laden.
+    fn fetch_provider_models(&mut self, id: String) {
+        self.set_view.provider_test.insert(id.clone(), None);
+        let base = providers::base_url(&id, &self.settings.custom_provider_url);
+        let key = providers::key(&id);
+        let (tx, ctx) = (self.git_tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let r = providers::fetch_models(base, key).await;
+            let _ = tx.send(GitMsg::ProviderModels(id, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Modell eines anderen Anbieters wählen: Wechsel startet den Agent-Loop neu, der Verlauf geht mit.
+    fn set_provider_model(&mut self, idx: usize, provider: String, model: String) {
+        let l = &mut self.live[idx];
+        let nb = BackendKind::OpenAi { provider: provider.clone() };
+        l.rec.cfg.model = model.clone();
+        l.actual_model.clear();
+        l.dirty = true;
+        if l.rec.cfg.backend != nb {
+            l.rec.cfg.backend = nb;
+            self.restart(idx);
+        } else {
+            l.send_cmd(BackendCmd::SetModel(model.clone()));
+        }
+        let ctx = self.ctx.clone();
+        self.toasts.info(&ctx, format!("{} {} · {}", crate::ui::i18n::t("Modell:", "Model:"), providers::name(&provider), input::short_model(&model)));
+    }
+
     fn set_model(&mut self, idx: usize, m: String) {
+        // zurück von einem anderen Anbieter zu Claude: Standard-Verbindung, Verlauf geht als Kontext mit
+        if matches!(self.live[idx].rec.cfg.backend, BackendKind::OpenAi { .. }) {
+            let b = if self.settings.default_backend == BackendKind::Api { BackendKind::Api } else { BackendKind::Cli };
+            self.live[idx].rec.cfg.backend = b;
+            self.restart(idx);
+        }
         let l = &mut self.live[idx];
         l.rec.cfg.model = m.clone();
         l.actual_model.clear();
@@ -1053,6 +1100,13 @@ impl App {
                 }
                 GitMsg::PanelDiff(f, d) => self.panel.diff = Some((f, d)),
                 GitMsg::CliVersion(r) => self.set_view.cli_version = Some(r),
+                GitMsg::ProviderModels(id, r) => {
+                    match &r {
+                        Ok(v) => { self.settings.provider_models.insert(id.clone(), v.clone()); self.settings_dirty = true; }
+                        Err(e) => { let ctx = self.ctx.clone(); self.toasts.error(&ctx, format!("{}: {e}", providers::name(&id))); }
+                    }
+                    self.set_view.provider_test.insert(id, Some(r.map(|v| v.len())));
+                }
                 GitMsg::Title(id, title) => {
                     if let Some(l) = self.live.iter_mut().find(|l| l.rec.id == id) {
                         if crate::store::sessions::has_auto_title(&l.rec) {
@@ -1302,7 +1356,8 @@ impl eframe::App for App {
                     }
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
                         let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks), editing: l.editing.is_some(),
-                            git: self.quick.as_ref().filter(|q| q.cwd == l.rec.cfg.cwd && self.quick_repo).map(|q| (q.branch.as_deref().unwrap_or("HEAD"), q.files.len())) };
+                            git: self.quick.as_ref().filter(|q| q.cwd == l.rec.cfg.cwd && self.quick_repo).map(|q| (q.branch.as_deref().unwrap_or("HEAD"), q.files.len())),
+                            providers: &self.provider_ready, provider_models: &self.settings.provider_models };
                         // same column as the chat (centered, max 780) instead of the full width
                         let avail = ui.available_width();
                         let w = (avail - 40.0).clamp(200.0, 780.0).round();
@@ -1396,6 +1451,9 @@ impl eframe::App for App {
                 }
                 input::InputAction::Stop => self.stop(idx),
                 input::InputAction::SetModel(m) => self.set_model(idx, m),
+                input::InputAction::SetProviderModel(pv, m) => self.set_provider_model(idx, pv, m),
+                input::InputAction::LoadProviderModels(pv) => self.fetch_provider_models(pv),
+                input::InputAction::OpenProviders => { self.side.view = sidebar::View::Settings; }
                 input::InputAction::SetEffort(e) => self.set_effort(idx, e),
                 input::InputAction::SetMode(m) => {
                     if m == PermissionMode::BypassPermissions { self.toasts.error(ui.ctx(), t("Achtung: Ohne Rückfrage führt Claude alles direkt aus.", "Careful: Claude now runs everything without asking.")); }
@@ -1420,10 +1478,19 @@ impl eframe::App for App {
             match a {
                 settings_view::SettingsAction::SaveApiKey(k) => { self.set_view.status = match settings::set_api_key(&k) { Ok(_) => t("API-Key gespeichert.", "API key saved.").into(), Err(e) => format!("{}: {e}", t("Fehler", "Error")) }; self.set_view.has_key = Some(settings::get_api_key().is_some()); }
                 settings_view::SettingsAction::DeleteApiKey => { let _ = settings::delete_api_key(); self.set_view.has_key = Some(false); }
+                settings_view::SettingsAction::SaveProviderKey(id, k) => {
+                    match providers::set_key(&id, &k) {
+                        Ok(()) => { self.refresh_providers(); self.fetch_provider_models(id); }
+                        Err(e) => self.toasts.error(ui.ctx(), format!("{}: {e}", t("Fehler", "Error"))),
+                    }
+                }
+                settings_view::SettingsAction::DeleteProviderKey(id) => { providers::delete_key(&id); self.settings.provider_models.remove(&id); self.set_view.provider_test.remove(&id); self.refresh_providers(); self.settings_dirty = true; }
+                settings_view::SettingsAction::TestProvider(id) => self.fetch_provider_models(id),
                 settings_view::SettingsAction::Changed => {
                     crate::ui::i18n::set_english(self.settings.language == settings::Language::En);
                     theme::apply(ui.ctx(), self.is_dark(), self.settings.font_size);
                     if !self.settings.tray_icon { ui::tray::remove(); }
+                    self.refresh_providers();
                     self.chat.reset();
                     self.settings_dirty = true;
                 }
@@ -1626,3 +1693,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 028 - Tastenkuerzel ueber die eigene Belegung, ruhen waehrend der Aufnahme in den Einstellungen
 // change 029 - Tabs: offene Sessions als Tabs, Wechsel passt Modus und Projekt an, Schliessen speichert und beendet den Prozess, Strg+Tab und Strg+W
 // change 030 - Andere Anbieter: OpenAI-kompatible Sessions starten, Verlauf als seed beim Start und beim Bearbeiten
+// change 031 - Anbieter in der Oberflaeche: Modelle laden, Modell eines Anbieters waehlen und zurueck zu Claude, Keys speichern und testen

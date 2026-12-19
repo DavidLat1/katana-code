@@ -18,6 +18,12 @@ pub struct SettingsState {
     confirm_wipe: bool,
     /// Aktion, für die gerade ein neues Kürzel aufgenommen wird.
     pub capturing: Option<crate::ui::keymap::Action>,
+    /// Eingabefelder für Anbieter-Keys.
+    provider_keys: std::collections::HashMap<String, String>,
+    /// Ergebnis „Verbindung testen“ je Anbieter (None = läuft).
+    pub provider_test: std::collections::HashMap<String, Option<Result<usize, String>>>,
+    /// Herkunft der Keys (zwischengespeichert; leeren, um neu zu lesen).
+    pub provider_src: std::collections::HashMap<String, crate::providers::KeySource>,
 }
 
 pub enum SettingsAction {
@@ -33,6 +39,9 @@ pub enum SettingsAction {
     EditGlobalMemory,
     RestoreHidden,
     WipeSessions,
+    SaveProviderKey(String, String),
+    DeleteProviderKey(String),
+    TestProvider(String),
 }
 
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -256,6 +265,61 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 });
             });
 
+            section(ui, t("ANBIETER", "PROVIDERS"), |ui| {
+                use crate::providers::{self, Auth, KeySource};
+                ui.label(RichText::new(t(
+                    "Andere Modelle per API-Key oder lokal. Werkzeuge und Modi funktionieren wie bei Claude. Code und Dateien gehen an den jeweiligen Anbieter – nur Ollama und LM Studio bleiben auf diesem PC. Keys liegen im Windows-Schlüsselbund.",
+                    "Other models via API key or locally. Tools and modes work as with Claude. Code and files go to that provider – only Ollama and LM Studio stay on this PC. Keys are kept in the Windows credential store.")).size(12.0).color(p.dim));
+                ui.add_space(6.0);
+                for pv in providers::ALL {
+                    let id = pv.id.to_string();
+                    let src = *st.provider_src.entry(id.clone()).or_insert_with(|| providers::key_source(pv.id));
+                    let ready = match pv.auth { Auth::None => true, Auth::Key if pv.id == providers::CUSTOM => !s.custom_provider_url.trim().is_empty(), Auth::Key => src != KeySource::Missing };
+                    let status = if pv.local { t("lokal, ohne Key", "local, no key") } else { match src {
+                        KeySource::Stored => t("Key gespeichert", "key saved"),
+                        KeySource::Env => t("Key aus Umgebung", "key from environment"),
+                        KeySource::Missing if pv.id == providers::CUSTOM && ready => t("eingerichtet", "set up"),
+                        KeySource::Missing => t("nicht eingerichtet", "not set up"),
+                    } };
+                    let dot = if ready && !pv.local { RichText::new("●").color(p.green) } else if pv.local { RichText::new("●").color(p.dim) } else { RichText::new("○").color(p.dim) };
+                    egui::CollapsingHeader::new(RichText::new(format!("{}   ", providers::name(pv.id))).color(p.text))
+                        .id_salt(("prov", pv.id)).icon(move |ui, openness, r| { let _ = openness; ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, dot.text(), egui::FontId::proportional(11.0), if ready && !pv.local { p.green } else { p.dim }); })
+                        .show(ui, |ui| {
+                        ui.label(RichText::new(status).size(11.5).color(p.dim));
+                        if pv.id == providers::CUSTOM {
+                            ui.horizontal(|ui| {
+                                ui.label(t("Basis-URL", "Base URL"));
+                                if ui.add(egui::TextEdit::singleline(&mut s.custom_provider_url).hint_text("https://…/v1").desired_width(280.0)).lost_focus() { a.push(SettingsAction::Changed); }
+                            });
+                        }
+                        if pv.auth == Auth::Key {
+                            ui.horizontal(|ui| {
+                                let buf = st.provider_keys.entry(id.clone()).or_default();
+                                let hint = if src == KeySource::Stored { t("gespeichert – zum Ersetzen neu eingeben", "saved – type to replace") } else { t("API-Key einfügen …", "Paste API key …") };
+                                ui.add(egui::TextEdit::singleline(buf).password(true).hint_text(hint).desired_width(240.0));
+                                if ui.add_enabled(!buf.trim().is_empty(), egui::Button::new(t("Speichern", "Save"))).clicked() {
+                                    a.push(SettingsAction::SaveProviderKey(id.clone(), std::mem::take(buf)));
+                                }
+                                if src == KeySource::Stored && ui.button(t("Entfernen", "Remove")).clicked() { a.push(SettingsAction::DeleteProviderKey(id.clone())); }
+                            });
+                            if src == KeySource::Env { ui.label(RichText::new(format!("{} {}", t("Gefunden in", "Found in"), pv.env)).size(11.5).color(p.dim)); }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(ready, egui::Button::new(t("Verbindung testen", "Test connection"))).clicked() { a.push(SettingsAction::TestProvider(id.clone())); }
+                            match st.provider_test.get(&id) {
+                                Some(None) => { ui.spinner(); }
+                                Some(Some(Ok(n))) => { ui.label(RichText::new(format!("✓ {n} {}", t("Modelle", "models"))).color(p.green)); }
+                                Some(Some(Err(e))) => { ui.label(RichText::new(format!("✗ {e}")).color(p.red)); }
+                                None => {}
+                            }
+                            if !pv.key_url.is_empty() {
+                                ui.hyperlink_to(if pv.local { t("Herunterladen", "Download") } else { t("Key besorgen", "Get a key") }, pv.key_url);
+                            }
+                        });
+                    });
+                }
+            });
+
             section(ui, t("TASTENKÜRZEL", "KEYBOARD SHORTCUTS"), |ui| {
                 use crate::ui::keymap::{self, Action, Keymap};
                 ui.label(RichText::new(t("Auf ein Kürzel klicken und die neue Kombination drücken. Esc bricht ab.", "Click a shortcut and press the new combination. Esc cancels.")).size(12.0).color(p.dim));
@@ -341,3 +405,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 007 - CLI-Pfad waehlen und testen, globale CLAUDE.md bearbeiten, Datenschutz-Karte, neue Tastenkuerzel
 // change 008 - Schalter fuer automatische Titel
 // change 009 - Tastenkuerzel frei belegbar: Aufnahme per Klick, Konflikte rot, einzeln oder alle zuruecksetzen
+// change 010 - Einstellungsseite Anbieter: Status, Key speichern oder entfernen, eigene URL, Verbindung testen, Link zum Key
