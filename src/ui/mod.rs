@@ -13,4 +13,5 @@ pub mod toast;
 pub mod usage;
 pub mod markdown;
 pub mod attach;
+pub mod side_panel;
 pub mod win_fix;

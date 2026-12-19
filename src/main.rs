@@ -101,6 +101,9 @@ enum GitMsg {
     Info(String),
     Message(String),
     Prs(Result<Vec<repo::PullRequest>, String>),
+    /// Schneller Git-Stand für Composer und Seitenleiste (None = kein Repository).
+    Quick(std::path::PathBuf, Option<ui::side_panel::QuickGit>),
+    PanelDiff(String, String),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -116,6 +119,12 @@ struct App {
     input: input::InputState,
     set_view: settings_view::SettingsState,
     git: git_panel::GitViewState,
+    /// Rechte Seitenleiste (Änderungen, Dateien) und schneller Git-Stand.
+    panel: ui::side_panel::PanelState,
+    quick: Option<ui::side_panel::QuickGit>,
+    quick_repo: bool,
+    quick_at: Option<std::time::Instant>,
+    quick_busy: bool,
     git_tx: Sender<GitMsg>,
     git_rx: Receiver<GitMsg>,
     ctx: egui::Context,
@@ -155,6 +164,7 @@ impl App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
+            panel: Default::default(), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
             last_usage_query: std::time::Instant::now(),
@@ -711,7 +721,7 @@ impl App {
                 }
             }
         }
-        if notify { self.notify = true; }
+        if notify { self.notify = true; self.quick_at = None; }
         // Warteschlange: nächste Nachricht senden, sobald der Turn fertig ist
         let ready: Vec<usize> = self.live.iter().enumerate().filter(|(_, l)| !l.running && !l.queue.is_empty() && l.perms.is_empty()).map(|(i, _)| i).collect();
         for i in ready {
@@ -848,6 +858,31 @@ impl App {
         }
     }
 
+    /// Branch und geänderte Dateien im Hintergrund holen (alle 15 s, nach jeder Antwort, bei Projektwechsel).
+    fn poll_quick_git(&mut self) {
+        if self.quick_busy || self.side.view != sidebar::View::Chat { return; }
+        let Some(l) = self.active.and_then(|i| self.live.get(i)) else { return };
+        if l.rec.cfg.chat_only { return; }
+        let cwd = l.rec.cfg.cwd.clone();
+        let stale = self.quick_at.map_or(true, |t| t.elapsed().as_secs() >= 15) || self.quick.as_ref().map_or(self.quick_repo, |q| q.cwd != cwd);
+        if !stale { return; }
+        self.quick_busy = true;
+        self.quick_at = Some(std::time::Instant::now());
+        let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let q = if !ops::is_repo(&cwd) { None } else {
+                ops::status(&cwd).ok().map(|s| ui::side_panel::QuickGit {
+                    cwd: cwd.clone(), branch: s.branch.clone(), ahead: s.ahead, behind: s.behind,
+                    files: s.files.iter().map(|f| {
+                        let c = if f.untracked { '?' } else if f.conflicted { '!' } else if f.worktree_status != '.' { f.worktree_status } else { f.index_status };
+                        (c, f.path.replace('\\', "/"))
+                    }).collect(),
+                })
+            };
+            let _ = tx.send(GitMsg::Quick(cwd, q)); ctx.request_repaint();
+        });
+    }
+
     fn poll_git(&mut self) {
         while let Ok(m) = self.git_rx.try_recv() {
             self.git.busy = false;
@@ -857,6 +892,12 @@ impl App {
                     Err(e) => { self.git.status = None; self.git.not_repo = e == "NOT_REPO"; if !self.git.not_repo { self.git.info = e; } }
                 },
                 GitMsg::Diff(t, d) => { self.git.diff_title = t; self.git.diff = d; }
+                GitMsg::Quick(cwd, q) => {
+                    self.quick_busy = false;
+                    self.quick_repo = q.is_some();
+                    self.quick = Some(q.unwrap_or(ui::side_panel::QuickGit { cwd, ..Default::default() }));
+                }
+                GitMsg::PanelDiff(f, d) => self.panel.diff = Some((f, d)),
                 GitMsg::Info(i) => if !i.is_empty() { if i.starts_with("Fehler") { self.toasts.error(&self.ctx, i.clone()); } else { self.toasts.info(&self.ctx, i.clone()); } self.git.info = i },
                 GitMsg::Message(m) => self.git.message = m,
                 GitMsg::Prs(r) => match r { Ok(v) => self.git.prs = Some(v), Err(e) => { self.git.prs = Some(vec![]); self.toasts.error(&self.ctx, e); } },
@@ -889,13 +930,16 @@ impl eframe::App for App {
         let [k_new, k_set, k_side, k_open, k_git, k_search, k_zin, k_zout, k_z0, k_esc] = k;
         // Menüs wie in der Desktop-App: Strg+Shift+I Modell, Strg+Shift+E Denkaufwand, Strg+Shift+M Modus; Shift+Tab rotiert den Modus
         let in_chat = self.side.view == sidebar::View::Chat;
-        let [k_model, k_effort, k_mode, k_cycle] = ui.input_mut(|i| {
+        let [k_model, k_effort, k_mode, k_cycle, k_panel] = ui.input_mut(|i| {
             let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
             [
                 in_chat && i.consume_key(cs, egui::Key::I), in_chat && i.consume_key(cs, egui::Key::E),
                 in_chat && i.consume_key(cs, egui::Key::M), in_chat && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab),
+                in_chat && i.consume_key(cs, egui::Key::D),
             ]
         });
+        if k_panel { self.panel.open = !self.panel.open; if self.panel.open { self.quick_at = None; } }
+        self.poll_quick_git();
         if k_model || k_effort { self.input.open_model = true; }
         if k_mode { self.input.open_mode = true; }
         let maxi = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
@@ -1006,12 +1050,31 @@ impl eframe::App for App {
         let mut chat_actions = vec![];
         let mut git_actions = vec![];
         let mut set_actions = vec![];
+        let mut panel_actions: Vec<ui::side_panel::PanelAction> = vec![];
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 24, right: 24, top: 0, bottom: 10 })).show(ui, |ui| {
             match self.side.view {
                 sidebar::View::Chat => {
                     let l = &self.live[idx];
+                    // rechte Seitenleiste: Änderungen und Dateien
+                    if self.panel.open && !l.rec.cfg.chat_only {
+                        let touched = ui::side_panel::touched_files(&l.rec.blocks, &l.rec.cfg.cwd);
+                        let quick = self.quick.as_ref().filter(|q| q.cwd == l.rec.cfg.cwd);
+                        let cwd = l.rec.cfg.cwd.clone();
+                        let ctx = ui.ctx().clone();
+                        let panel = &mut self.panel;
+                        let quick_repo = self.quick_repo;
+                        egui::Panel::right("side_panel").default_size(330.0).size_range(240.0..=640.0).resizable(true)
+                            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(10).corner_radius(10))
+                            .show(ui, |ui| {
+                                self.input.with_files(&cwd, &ctx, |files| {
+                                    let inp = ui::side_panel::PanelInput { git: quick, touched: &touched, files, is_repo: quick_repo || quick.is_none() };
+                                    panel_actions = ui::side_panel::show(ui, panel, &inp);
+                                });
+                            });
+                    }
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
-                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks), editing: l.editing.is_some() };
+                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks), editing: l.editing.is_some(),
+                            git: self.quick.as_ref().filter(|q| q.cwd == l.rec.cfg.cwd && self.quick_repo).map(|q| (q.branch.as_deref().unwrap_or("HEAD"), q.files.len())) };
                         // same column as the chat (centered, max 780) instead of the full width
                         let avail = ui.available_width();
                         let w = (avail - 40.0).clamp(200.0, 780.0).round();
@@ -1085,6 +1148,9 @@ impl eframe::App for App {
                     }
                 }
                 input::InputAction::CancelEdit => { self.live[idx].editing = None; self.input.text.clear(); }
+                input::InputAction::TogglePanel(tab) => {
+                    if self.panel.open && self.panel.tab == tab { self.panel.open = false; } else { self.panel.open = true; self.panel.tab = tab; self.quick_at = None; }
+                }
                 input::InputAction::Stop => self.stop(idx),
                 input::InputAction::SetModel(m) => self.set_model(idx, m),
                 input::InputAction::SetEffort(e) => self.set_effort(idx, e),
@@ -1137,6 +1203,34 @@ impl eframe::App for App {
             self.side.view = sidebar::View::Chat;
         }
         if let Some(e) = self.input.attach_error.take() { self.toasts.error(ui.ctx(), e); }
+        for a in panel_actions {
+            use ui::side_panel::PanelAction as PA;
+            let cwd = self.cwd();
+            match a {
+                PA::ShowDiff(f) => {
+                    let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+                    std::thread::spawn(move || {
+                        let mut d = ops::diff(&cwd, &ops::DiffTarget::File { path: f.clone(), staged: false }).unwrap_or_else(|e| e.to_string());
+                        if d.trim().is_empty() { d = ops::diff(&cwd, &ops::DiffTarget::File { path: f.clone(), staged: true }).unwrap_or_default(); }
+                        let _ = tx.send(GitMsg::PanelDiff(f, d)); ctx.request_repaint();
+                    });
+                }
+                PA::Discard(f) => {
+                    match ops::discard(&cwd, &f) {
+                        Ok(()) => { self.toasts.info(ui.ctx(), format!("{} {f}", t("Verworfen:", "Discarded:"))); if self.panel.diff.as_ref().is_some_and(|(d, _)| *d == f) { self.panel.diff = None; } }
+                        Err(e) => self.toasts.error(ui.ctx(), e.to_string()),
+                    }
+                    self.quick_at = None;
+                }
+                PA::Mention(f) => {
+                    if !self.input.text.is_empty() && !self.input.text.ends_with(' ') { self.input.text.push(' '); }
+                    self.input.text.push_str(&format!("@{f} "));
+                    self.input.focus_next = true;
+                }
+                PA::OpenGit => { self.side.view = sidebar::View::Git; self.refresh_git(); }
+                PA::Refresh => self.quick_at = None,
+            }
+        }
 
         // ---- Window title + taskbar attention ----
         let wt = format!("{} – Katana Code", title);
@@ -1229,3 +1323,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 020 - Nachrichten-Warteschlange waehrend einer Antwort, angeheftete Todo-Liste, Subagent-Fortschritt
 // change 021 - Bilder anhaengen per Dialog, Ziehen und Strg+V, Nachricht bearbeiten und Retry setzen die CLI per resume-session-at und fork-session an der richtigen Stelle neu an
 // change 022 - Sidebar: Anheften und Archivieren werden in den Einstellungen gespeichert
+// change 023 - rechte Seitenleiste mit Aenderungen und Dateibaum, Branch und Aenderungsanzahl unter dem Composer, Strg+Shift+D

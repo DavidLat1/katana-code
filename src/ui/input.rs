@@ -66,6 +66,8 @@ pub enum InputAction {
     RemoveQueued(usize),
     /// Bearbeiten einer früheren Nachricht abbrechen.
     CancelEdit,
+    /// Seitenleiste mit Änderungen bzw. Dateien umschalten.
+    TogglePanel(super::side_panel::Tab),
 }
 
 /// Farbe des Modus-Chips (wie in Claude Code: neutral, grün, blau, violett, rot).
@@ -210,6 +212,8 @@ pub struct InputInfo<'a> {
     pub todos: Option<&'a serde_json::Value>,
     /// Es wird gerade eine frühere Nachricht bearbeitet.
     pub editing: bool,
+    /// Git: Branch und Anzahl geänderter Dateien.
+    pub git: Option<(&'a str, usize)>,
 }
 
 /// Kontextfenster eines Modells (Tokens).
@@ -257,6 +261,13 @@ fn walk(root: &Path, cap: usize) -> Vec<String> {
 }
 
 impl InputState {
+    /// Dateiliste des Projekts (lädt im Hintergrund nach) für den Dateibaum.
+    pub fn with_files<R>(&self, root: &Path, ctx: &egui::Context, f: impl FnOnce(&[String]) -> R) -> R {
+        self.ensure_files(root, ctx);
+        let g = self.files.lock().unwrap();
+        if g.root == root { f(&g.files) } else { f(&[]) }
+    }
+
     fn ensure_files(&self, root: &Path, ctx: &egui::Context) {
         let mut g = self.files.lock().unwrap();
         if g.loading || (g.root == root && !g.files.is_empty()) { return; }
@@ -622,13 +633,36 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         });
     });
     ui.add_space(4.0);
-    ui.vertical_centered(|ui| {
-        if !info.chat_only && *info.perm != PermissionMode::Default {
+    ui.horizontal(|ui| {
+        let full = ui.available_width();
+        // links: Branch und Änderungen (Klick öffnet die Seitenleiste), rechts: Dateien
+        if !info.chat_only {
+            if let Some((branch, n)) = info.git {
+                let txt = if n > 0 { format!("⎇ {branch} · {n} {}", t("geändert", "changed")) } else { format!("⎇ {branch}") };
+                let r = ui.add(egui::Label::new(RichText::new(txt).size(11.0).color(if n > 0 { p.yellow } else { p.dim })).sense(Sense::click()));
+                if r.on_hover_text(t("Änderungen anzeigen (Strg+Shift+D)", "Show changes (Ctrl+Shift+D)")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    actions.push(InputAction::TogglePanel(super::side_panel::Tab::Changes));
+                }
+            }
+        }
+        let used = full - ui.available_width();
+        let hint = if !info.chat_only && *info.perm != PermissionMode::Default {
             let on = if crate::ui::i18n::en() { "on" } else { "an" };
-            let txt = format!("{} {} {on}  ({})", super::settings_view::perm_icon(info.perm), perm_label(info.perm), t("Shift+Tab zum Wechseln", "Shift+Tab to cycle"));
-            ui.label(RichText::new(txt).size(11.0).color(mode_color(p, info.perm)));
+            (format!("{} {} {on}  ({})", super::settings_view::perm_icon(info.perm), perm_label(info.perm), t("Shift+Tab zum Wechseln", "Shift+Tab to cycle")), mode_color(p, info.perm))
         } else {
-            ui.label(RichText::new(t("Enter senden · Shift+Enter neue Zeile · / Befehle · @ Dateien", "Enter send · Shift+Enter new line · / commands · @ files")).size(11.0).color(p.dim));
+            (t("Enter senden · Shift+Enter neue Zeile · / Befehle · @ Dateien", "Enter send · Shift+Enter new line · / commands · @ files").to_string(), p.dim)
+        };
+        let g = ui.painter().layout_no_wrap(hint.0.clone(), FontId::proportional(11.0), hint.1);
+        let left = ((full - g.size().x) / 2.0 - used).max(8.0);
+        ui.add_space(left);
+        ui.label(RichText::new(hint.0).size(11.0).color(hint.1));
+        if !info.chat_only {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = ui.add(egui::Label::new(RichText::new(t("🗀 Dateien", "🗀 Files")).size(11.0).color(p.dim)).sense(Sense::click()));
+                if r.on_hover_text(t("Dateibaum des Projekts", "Project file tree")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    actions.push(InputAction::TogglePanel(super::side_panel::Tab::Files));
+                }
+            });
         }
     });
 
@@ -681,3 +715,4 @@ mod walk_tests {
 // change 004 - Modell-Popup mit Suche, weiteren Modellen, Denkaufwand und Verbindung - Modus-Popup farbig mit Ziffernwahl - Plus-Menue - Modus-Hinweis unter dem Composer
 // change 005 - Angeheftete Todo-Liste, Warteschlange fuer Nachrichten waehrend Claude arbeitet, Prompt-Verlauf mit Pfeiltasten
 // change 006 - Bild-Anhaenge mit Vorschau-Kacheln, Einfuegen per Strg+V, Hinweis beim Bearbeiten einer frueheren Nachricht
+// change 007 - Branch und Aenderungen unter dem Composer, Dateien-Knopf, Dateiliste fuer den Dateibaum
