@@ -1,112 +1,79 @@
 <div align="center">
 
-[English](README.md) | **Deutsch**
+# Katana Code
 
-# ⚔️ Katana Code
+**Eine native Desktop-App für KI-gestütztes Programmieren.**
+Geschrieben in Rust. Kein Electron, keine Browser-Engine, keine Hintergrunddienste.
 
-**Eine native, blitzschnelle Desktop-App für KI-gestütztes Programmieren mit Claude.**
-Geschrieben in Rust. Kein Electron, kein Browser, kein Ballast.
+[Download](https://github.com/DavidLat1/katana-code/releases/latest) · [Changelog](CHANGELOG.md) · [English](README.md)
 
 ![Rust](https://img.shields.io/badge/Rust-2024-D97757?logo=rust&logoColor=white)
-![egui](https://img.shields.io/badge/UI-egui%200.38-262624)
-![Plattform](https://img.shields.io/badge/Plattform-Windows-0078D4?logo=windows&logoColor=white)
-![Renderer](https://img.shields.io/badge/Renderer-DX12%20%2F%20wgpu-5E5CE6)
-![Tests](https://img.shields.io/badge/Tests-55%20bestanden-7FC88A)
+![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
+![Tests](https://img.shields.io/badge/Tests-75%20bestanden-5A9E6F)
+![Telemetry](https://img.shields.io/badge/Telemetrie-keine-262624)
 
 </div>
 
 ---
 
-## Was ist Katana Code?
+Katana Code ist ein Coding-Agent als eigenständige Anwendung. Du öffnest einen Projektordner, beschreibst, was du brauchst, und der Agent liest, ändert und testet den Code direkt im Projekt. Git-Client, Diff-Ansicht und Dateibaum sind eingebaut, Terminal, Editor und Browser bleiben zu.
 
-Katana Code ist ein Coding-Agent als **eigenständige Desktop-Anwendung**: Du wählst einen Projektordner, chattest mit Claude, und Claude liest, ändert und testet Code direkt in deinem Projekt. Dazu kommt ein vollwertiger Git-Client, sodass du nie zwischen Terminal, Editor und Browser wechseln musst.
+Die Oberfläche folgt dem ruhigen, typografischen Stil der Claude-Apps, ist aber vollständig nativ: Sie startet sofort, rendert über DX12 und braucht nur einen Bruchteil des Speichers eines Web-Clients.
 
-Die Oberfläche ist an die warme, ruhige Optik von Claude angelehnt, läuft aber komplett nativ. Das Ergebnis ist eine App, die sich wie ein Mac-Programm anfühlt, sofort startet und kaum Arbeitsspeicher braucht.
+## Funktionen
 
-## ✨ Highlights
+### Gespräch
 
-| | |
-|---|---|
-| 💬 **Chat und Code** | Umschalter oben in der Seitenleiste: *Code* arbeitet in einem Projektordner mit eigener Session-Liste, *Chat* ist ein reines Gespräch ohne Dateizugriff. |
-| ⌨️ **Alle Claude-Code-Befehle** | 27 Slash-Befehle mit eigenen Dialogen (`/usage`, `/context`, `/model`, `/permissions`, `/doctor`, `/memory`, `/resume`, `/review`, …). `/` tippen, weiterschreiben, mit `Tab` vervollständigen. |
-| 📎 **@-Dateien** | `@` öffnet eine Dateisuche, oder Dateien einfach aufs Fenster ziehen. |
-| 📊 **Abo-Limits wie in der Claude-App** | 5-Stunden- und Wochenlimit als Ring in Seitenleiste und Eingabefeld, Warnung ab 80 %, Reset-Zeiten, `/usage` mit Balken. |
-| 🧠 **Modell und Modus direkt im Eingabefeld** | Modell-Menü mit Suche und Denkaufwand (`Strg+Shift+I`), Modus-Menü Manuell / Edits automatisch / Plan / Auto / Ohne Rückfrage (`Strg+Shift+M`, `Shift+Tab` wechselt). Ohne Neustart der CLI. |
-| ✅ **Interaktive Karten** | Plan-Bestätigung mit gerendertem Markdown, Multiple-Choice-Fragen, Berechtigungskarten mit Diff-Vorschau und Tasten `1`/`2`/`3`. |
-| 📝 **Reicher Chat** | Tabellen, klickbare Links, Syntax-Highlighting, angeheftete Aufgabenliste, Subagent-Fortschritt, Warteschlange, Bearbeiten und Retry mit echtem Zurückspulen der CLI, Bild-Anhänge (`Strg+V`). |
-| 🗂️ **Änderungen und Dateien** | Rechte Seitenleiste (`Strg+Shift+D`) mit allen geänderten Dateien, Diff und Verwerfen, dazu ein Dateibaum. Branch und Änderungsanzahl unter dem Eingabefeld. |
-| 🔔 **Windows-Integration** | Tray-Status, Windows-Benachrichtigungen, wenn Claude fertig ist oder fragt, Befehlspalette (`Strg+Shift+P`), Design folgt Windows. |
-| 🌍 **Deutsch und Englisch** | Die ganze Oberfläche ist in den Einstellungen umschaltbar. |
-| 🪟 **macOS-Titelleiste** | Eigene Fensterleiste mit rot/gelb/grünen Ampel-Punkten statt der Windows-Standardleiste. Ziehen zum Verschieben, Doppelklick zum Maximieren. |
-| 💬 **Zwei Backends** | **CLI-Modus** nutzt dein Claude-Abo über die `claude`-CLI. **API-Modus** spricht direkt mit der Anthropic-API und bringt eigene Tools mit. |
-| 🛠️ **Agent mit Werkzeugen** | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch` und `TodoWrite`, mit Pfadbegrenzung auf das Projekt. |
-| 🔐 **Berechtigungen** | Jeder riskante Tool-Aufruf kann bestätigt oder abgelehnt werden. Der Berechtigungsmodus ist pro Session wählbar. |
-| 🌿 **Integrierter Git-Client** | Status, Diff mit Farbmarkierung, Stage/Unstage/Verwerfen, Commit, Push, Pull, Fetch, Branches, Stash, Verlauf und Pull Requests. |
-| 🤖 **Commit-Nachrichten per KI** | Ein Klick, und Claude schreibt die Commit-Nachricht aus deinem Diff. |
-| 🚀 **Repo auf GitHub erstellen** | Mit `/create_repo` wird aus dem Projektordner ein GitHub-Repo, inklusive Push (über `gh`). |
-| 💾 **Alles bleibt gespeichert** | Sessions, Fenstergröße und -position, Maximiert-Status, Seitenleisten-Breite, Theme, Schriftgröße, Modell und Backend. |
-| 🌗 **Dunkel, Hell oder wie Windows** | Zwei sorgfältig abgestimmte Paletten, Schriftgröße stufenlos einstellbar. |
-| 🔑 **Sicherer API-Key** | Der Key liegt in der Windows-Anmeldeinformationsverwaltung, nicht in einer Klartextdatei. |
+- **Chat- und Code-Modus.** *Code* arbeitet in einem Projektordner mit vollem Werkzeugzugriff. *Chat* ist ein reines Gespräch ohne Dateizugriff.
+- **Tabs.** Mehrere Sessions nebeneinander, Wechsel mit `Strg+Tab`. Neue Sessions bekommen automatisch einen kurzen Titel.
+- **Gut lesbare Antworten.** Markdown mit Überschriften, Listen, Tabellen und Links; Codeblöcke mit Syntaxfarben, Kopfzeile, Kopieren und Zeilenumbruch.
+- **Ruhige Werkzeuganzeige.** Aufeinanderfolgende Werkzeugaufrufe werden zu einer Zeile wie *3 Dateien gelesen · 2 bearbeitet · 1 Befehl* zusammengefasst. Die Statuszeile zeigt, was gerade passiert, und der Denkblock, wie lange das Modell nachgedacht hat.
+- **Bearbeiten und neu erzeugen.** Frühere Nachrichten bearbeiten oder eine Antwort neu erzeugen; die Session wird passend zurückgesetzt. Abgeschnittene Antworten lassen sich mit einem Klick fortsetzen.
+- **Anhänge.** Bilder per Dialog, Drag and Drop oder `Strg+V`; `@` öffnet die Dateisuche.
 
-## 🖥️ Bedienung
+### Modelle und Anbieter
 
-### Tastenkürzel
+| Backend | Anmeldung | Was du bekommst |
+|---|---|---|
+| Claude CLI | Dein Claude-Abo über die offizielle `claude`-CLI | Alle Funktionen von Claude Code, Slash-Befehle, Nutzungslimits |
+| Anthropic API | API-Key | Direktes Streaming mit eingebauten Werkzeugen und Prompt-Caching |
+| OpenAI-kompatibel | API-Key | OpenRouter, OpenAI, Google Gemini, Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Cerebras oder ein eigener Endpunkt |
+| Lokale Modelle | Keine | Ollama und LM Studio auf dem eigenen Rechner |
+| Codex CLI | Dein ChatGPT-Abo über die offizielle `codex`-CLI | Der Agent von OpenAI in einer Lese- oder Arbeitsordner-Sandbox |
+| Google Antigravity | Dein Google-Konto über die offizielle `agy`-CLI | Gemini-Modelle im Plan-, Bearbeiten- oder Auto-Modus |
 
-| Kürzel | Aktion |
-|---|---|
-| `Strg` + `N` | Neue Session |
-| `Strg` + `O` | Projektordner öffnen |
-| `Strg` + `B` | Seitenleiste ein-/ausblenden |
-| `Strg` + `,` | Einstellungen |
-| `Strg` + `Shift` + `G` | Git-Ansicht |
-| `Strg` + `K` | Sessions durchsuchen |
-| `Strg` + `Shift` + `P` | Befehlspalette |
-| `Strg` + `Shift` + `I` / `E` / `M` | Modell, Denkaufwand, Modus |
-| `Shift` + `Tab` | Modus wechseln (Manuell → Edits → Plan → Auto) |
-| `Strg` + `Shift` + `D` | Änderungen und Dateien |
-| `Strg` + `V` | Bild aus der Zwischenablage anhängen |
-| `↑` / `↓` | Frühere Eingaben (leeres Eingabefeld) |
-| `1` / `2` / `3`, `Enter`, `Esc` | Rückfrage beantworten |
-| `Strg` + `+` / `-` / `0` | Schriftgröße |
-| `Esc` | Claude stoppen |
-| `Tab` | `/`-Befehl oder `@`-Datei vervollständigen |
-| `Enter` / `Shift` + `Enter` | Senden / neue Zeile |
+Das Modell lässt sich jederzeit im Eingabefeld wechseln. Wechselst du mitten im Gespräch den Anbieter, wird der bisherige Verlauf übergeben, damit das neue Modell weitermachen kann.
 
-### Slash-Befehle
+### Arbeiten im Projekt
 
-Tippe `/` im Eingabefeld, um die Befehlspalette zu öffnen (mit unscharfer Suche).
+- **Berechtigungsmodi.** Manuell, Änderungen annehmen, Plan, Auto und Bypass, pro Session wählbar und mit `Shift+Tab` durchschaltbar. Riskante Aktionen erscheinen als Karte mit Diff-Vorschau und Tastenantworten.
+- **Werkzeuge.** `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch` und `TodoWrite`, beschränkt auf den Projektordner.
+- **Änderungen.** Jede geänderte Datei mit Diff und Verwerfen-Knopf, dazu der Dateibaum des Projekts (`Strg+Shift+D`).
+- **Git-Client.** Status, Stagen, Commit mit erzeugter Nachricht, Push, Pull, Branches, Stash, Verlauf und Pull Requests. `/create_repo` veröffentlicht einen Ordner als privates GitHub-Repository.
+- **Slash-Befehle.** `/usage`, `/context`, `/model`, `/permissions`, `/doctor`, `/memory`, `/resume`, `/review` und weitere, jeweils mit eigenem Dialog.
 
-| Befehl | Wirkung |
-|---|---|
-| `/help` | Alle Befehle im Überblick |
-| `/usage`, `/cost` | Token-Verbrauch der Session und insgesamt |
-| `/context` | Auslastung des Kontextfensters |
-| `/model`, `/permissions`, `/plan` | Modell und Berechtigungsmodus wählen |
-| `/status`, `/doctor` | Verbindungsstatus und Check von claude, git und gh |
-| `/init`, `/memory` | `CLAUDE.md` erstellen und bearbeiten |
-| `/review`, `/security-review` | Code-Review und Sicherheits-Review der Änderungen |
-| `/resume`, `/rename`, `/export`, `/new`, `/clear`, `/compact` | Sessions verwalten (Export als Markdown) |
-| `/mcp`, `/agents` | Eingerichtete MCP-Server und Subagents |
-| `/git`, `/create_repo` | Git-Ansicht, GitHub-Repo erstellen (standardmäßig privat) |
-| `/config`, `/theme`, `/language`, `/exit` | Einstellungen |
+### Die App
 
-Im CLI-Modus stehen zusätzlich alle Befehle der installierten `claude`-CLI zur Verfügung.
+- Nutzungslimits als Ring in der Seitenleiste, mit Warnung ab 80 % und Reset-Zeiten.
+- Einstellungen mit eigener Navigation: Allgemein, Claude, KI-Anbieter, Nutzung, Tastenkürzel, GitHub, Datenschutz.
+- Alle Tastenkürzel frei belegbar, Konflikte werden markiert.
+- Tray-Status und Windows-Benachrichtigungen, wenn eine Aufgabe fertig ist oder eine Antwort braucht.
+- Dunkles, helles oder System-Design, einstellbare Schriftgröße, Oberfläche auf Deutsch und Englisch.
+- Sessions, Entwürfe, Fensterposition und Layout bleiben erhalten.
 
-## 📦 Download
+## Installation
 
-Die fertige `katana-code-v0.2.0-windows-x64.exe` gibt es unter [**Releases**](https://github.com/DavidLat1/katana-code/releases/latest). Die Datei ist nicht signiert, daher zeigt Windows SmartScreen eventuell eine Warnung („Weitere Informationen“ → „Trotzdem ausführen“).
+`katana-code-<version>-windows-x64.exe` aus dem [neuesten Release](https://github.com/DavidLat1/katana-code/releases/latest) herunterladen und starten. Ein Installer ist nicht nötig.
 
-## 🚀 Loslegen
+Die Datei ist noch nicht signiert, deshalb fragt Windows SmartScreen eventuell nach (*Weitere Informationen* → *Trotzdem ausführen*).
 
-### Voraussetzungen
+**Voraussetzungen**
 
 - Windows 10 oder 11
-- [Rust](https://rustup.rs) (aktuelle stabile Version)
-- Für den CLI-Modus: die [Claude CLI](https://docs.anthropic.com/en/docs/claude-code), eingeloggt über `/login`
-- Für den API-Modus: ein Anthropic-API-Key (wird in den Einstellungen hinterlegt)
-- Optional: [`git`](https://git-scm.com) und die [GitHub CLI `gh`](https://cli.github.com) für die Git-Funktionen
+- Mindestens ein Backend: die [Claude CLI](https://docs.anthropic.com/en/docs/claude-code), ein API-Key, ein lokaler Modellserver, die Codex CLI oder Antigravity
+- Optional: [`git`](https://git-scm.com) und die [GitHub CLI](https://cli.github.com) für die Git-Funktionen
 
-### Bauen und starten
+## Selbst bauen
 
 ```powershell
 git clone https://github.com/DavidLat1/katana-code.git
@@ -114,91 +81,71 @@ cd katana-code
 cargo run --release
 ```
 
-Der erste Release-Build dauert einige Minuten, danach geht es schnell.
+Benötigt eine aktuelle stabile [Rust-Toolchain](https://rustup.rs). Die Tests laufen mit `cargo test`; sie decken die Stream-Parser aller Backends, das Steuerprotokoll, Werkzeugrechte und Pfadgrenzen, Markdown, Git-Operationen gegen ein lokales Remote, die Anbieter-Verwaltung und das Speichern von Sessions ab.
 
-### Tests
+## Tastenkürzel
 
-```powershell
-cargo test
-```
+Alle Kürzel lassen sich unter *Einstellungen → Tastenkürzel* ändern. Die Standardbelegung:
 
-Die 55 Tests decken u. a. den SSE-Parser, den CLI-Stream-Parser und das Control-Protokoll (Limits, Nutzung, initialize, Zurückspulen), die Tool-Berechtigungen und Pfadgrenzen, Markdown, das Verkleinern von Bildern, die Git-Operationen (inklusive Push/Pull gegen ein lokales Remote) sowie Speichern und Laden von Sessions ab.
+| Kürzel | Aktion |
+|---|---|
+| `Strg+N` | Neue Session |
+| `Strg+Tab` / `Strg+Shift+Tab` | Nächster / vorheriger Tab |
+| `Strg+W` | Tab schließen |
+| `Strg+O` | Projektordner öffnen |
+| `Strg+K` | Sessions durchsuchen |
+| `Strg+Shift+P` | Befehlspalette |
+| `Strg+Shift+I` / `E` / `M` | Modell, Aufwand, Modus |
+| `Shift+Tab` | Berechtigungsmodus wechseln |
+| `Strg+Shift+D` | Änderungen und Dateien |
+| `Strg+Shift+G` | Git-Ansicht |
+| `Strg+B` | Seitenleiste ein/aus |
+| `Strg+,` | Einstellungen |
+| `Esc` | Aktuelle Antwort stoppen |
 
-## 🏗️ Architektur
+## Datenschutz und Sicherheit
+
+Katana Code hat keine Telemetrie, keine Analyse und keine Update-Abfrage. Die App verbindet sich nur mit dem Anbieter, den du auswählst.
+
+- **Deine Anmeldungen bleiben bei den offiziellen Werkzeugen.** Die App liest nie die Login-Dateien von Claude, Codex oder Antigravity. Ob du angemeldet bist, fragt sie bei der jeweiligen CLI selbst nach.
+- **API-Keys** liegen in der Windows-Anmeldeinformationsverwaltung, nie in einer Einstellungsdatei oder einem Log. Ein Key wird nur über HTTPS oder an einen Server auf deinem eigenen Rechner gesendet.
+- **Die Agent-Werkzeuge** verweigern in jedem Modus den Zugriff auf Zugangsdaten (Claude-Login, `.ssh`, `.aws`, Token der GitHub CLI, die Daten der App selbst).
+- **Im Chat-Modus** kann nichts geschrieben werden: Codex läuft dort schreibgeschützt, Antigravity im Plan-Modus.
+- **Neue GitHub-Repositories** werden privat angelegt.
+- **Deine Daten** liegen unter `%APPDATA%\KatanaCode` (Sessions und Einstellungen) und werden von der App nie hochgeladen. Mit `KATANA_DATA_DIR` lässt sich der Ort ändern.
+
+Der Bypass-Modus und jeder freigegebene Shell-Befehl können alles, was dein Windows-Benutzer kann. Nutze ihn nur in Projekten, denen du vertraust.
+
+Sicherheitsprobleme bitte über [GitHub Issues](https://github.com/DavidLat1/katana-code/issues) melden.
+
+## Architektur
 
 ```
 src/
-├── main.rs            App-Schleife, Fenster, Shortcuts, Verdrahtung
-├── core.rs            Gemeinsamer Vertrag: UiEvent, BackendCmd, Block, SessionConfig
+├── main.rs          App-Schleife, Tabs, Tastenkürzel, Verdrahtung
+├── core.rs          Vertrag zwischen UI und Backends: UiEvent, BackendCmd, Block
+├── providers.rs     Anbieter, Key-Speicher, Modelllisten
 ├── backend/
-│   ├── cli.rs         claude-Subprozess, Stream-JSON-Parser, Permission-Brücke
-│   ├── api.rs         Anthropic-API mit SSE-Streaming, Agent-Loop, Prompt-Caching
-│   └── tools.rs       Lokale Tools mit Berechtigungs- und Pfadprüfung
-├── git/
-│   ├── ops.rs         Status, Diff, Commit, Branches, Stash, Push/Pull
-│   └── repo.rs        GitHub-Repo erstellen, Pull Requests (über gh)
-├── store/
-│   ├── sessions.rs    Sessions speichern, laden, umbenennen, löschen, CLI-Import
-│   └── settings.rs    Einstellungen und API-Key-Ablage
-└── ui/
-    ├── titlebar.rs    macOS-Titelleiste
-    ├── sidebar.rs     Sessions nach Projekt gruppiert, Suche, Kontextmenü
-    ├── chat.rs        Chatliste, Tool-Karten, Plan-/Frage-/Berechtigungskarten
-    ├── markdown.rs    Markdown-Parser, Tabellen, Links, Syntax-Highlighting
-    ├── input.rs       Eingabefeld, Slash-Palette, Modell- und Modus-Menü
-    ├── usage.rs       Abo-Limits: Ring, Balken, Banner
-    ├── side_panel.rs  Änderungen und Dateibaum
-    ├── attach.rs      Bild-Anhänge
-    ├── palette.rs     Befehlspalette
-    ├── tray.rs        Tray-Symbol und Windows-Benachrichtigungen
-    ├── onboarding.rs  Einrichtung beim ersten Start
-    ├── git_panel.rs   Git-Ansicht
-    ├── settings_view.rs
-    └── theme.rs       Paletten, Fonts, Widgets
+│   ├── cli.rs       Claude CLI: Stream-JSON, Steuerprotokoll, Rechte
+│   ├── api.rs       Anthropic- und OpenAI-kompatibles Streaming, Agent-Schleife
+│   ├── openai.rs    OpenAI-Format und Zusammensetzen des Streams
+│   ├── agent_cli.rs Codex CLI und Antigravity
+│   └── tools.rs     Lokale Werkzeuge mit Rechte- und Pfadprüfung
+├── git/             Git-Operationen, Repositories und Pull Requests über gh
+├── store/           Sessions und Einstellungen, atomar geschrieben
+└── ui/              Chat, Markdown, Eingabefeld, Seitenleiste, Einstellungen, Design
 ```
 
-**Technik:** Rust (Edition 2024), [egui/eframe](https://github.com/emilk/egui) für die Oberfläche, `wgpu` mit DX12 als Renderer, `tokio` und `reqwest` für Streaming und Prozesse, ein eigener kleiner Markdown-Parser, `image` für Anhänge, `keyring` für den Schlüsselbund.
+UI und Backends sprechen nur über `UiEvent` und `BackendCmd` miteinander, ein neuer Anbieter berührt die Oberfläche also nicht. Netzwerk, Prozesse, Git und Dateizugriffe laufen außerhalb des UI-Threads und melden sich über Kanäle zurück; das Fenster zeichnet nur neu, wenn sich etwas ändert.
 
-**Design-Prinzipien**
+**Stack:** Rust 2024, [egui/eframe](https://github.com/emilk/egui) mit `wgpu` auf DX12, `tokio`, `reqwest` mit rustls, `keyring`.
 
-- **Ein Vertrag, zwei Backends:** UI und Backends sprechen nur über `UiEvent` und `BackendCmd`. Ein neues Backend lässt sich ohne UI-Änderung ergänzen.
-- **UI-Thread bleibt frei:** Backends, Git und Dateizugriffe laufen in Threads bzw. auf der Tokio-Runtime und melden sich über Kanäle zurück. Neu gezeichnet wird nur, wenn etwas passiert.
-- **Atomares Speichern:** Sessions und Einstellungen werden über eine temporäre Datei und Umbenennen geschrieben, damit nach einem Absturz nichts halb geschrieben ist.
+## Fehlerbehebung
 
-## 💾 Wo liegen meine Daten?
+**Die App schließt sich beim Start mit `0xc0000005`.** Manche Vulkan-Treiber stürzen bei der Initialisierung ab. Katana Code nutzt standardmäßig DX12 und fällt auf GL zurück; mit `WGPU_BACKEND=dx12`, `vulkan` oder `gl` lässt sich der Renderer erzwingen.
 
-Alles liegt unter `%APPDATA%\KatanaCode` (überschreibbar mit der Umgebungsvariable `KATANA_DATA_DIR`): `settings.json` und die gespeicherten Sessions. Der API-Key liegt separat in der Windows-Anmeldeinformationsverwaltung.
+**Ein Anbieter meldet *nicht installiert*.** Die CLI installieren (`npm i -g @openai/codex` für Codex, den Antigravity-Installer für `agy`) und unter *Einstellungen → KI-Anbieter* auf *Status prüfen* klicken.
 
-## 🔒 Sicherheit
+## Mitmachen
 
-- Katana Code **liest oder sendet nie deinen Claude-Login**. Im CLI-Modus prüft die App nur, ob `~/.claude/.credentials.json` existiert; die Anmeldung übernimmt die `claude`-CLI selbst.
-- Der API-Key liegt ausschließlich im Windows-Schlüsselbund (kein Klartext-Fallback).
-- Die Agent-Tools (`Read`, `Glob`, `Grep`, `Edit`, `Write`) verweigern den Zugriff auf Zugangsdaten (Claude-Login, `.ssh`, `.aws`, `gh`-Token, App-Daten), unabhängig vom Berechtigungsmodus.
-- Neue GitHub-Repos werden standardmäßig als **privat** angelegt.
-- Hinweis: Im Modus „Bypass“ und bei jedem Bash-Befehl, den du freigibst, kann der Agent alles tun, was dein Windows-Benutzer darf. Nutze Bypass nur in Projekten, denen du vertraust.
-
-Sicherheitslücke gefunden? Bitte als [Issue](https://github.com/DavidLat1/katana-code/issues) melden.
-
-## 🩺 Fehlerbehebung
-
-**Die App stürzt beim Start ab (`0xc0000005`)?** Auf manchen Systemen crasht der Vulkan-Treiber. Katana Code nutzt deshalb standardmäßig DX12 mit GL als Fallback. Mit `WGPU_BACKEND=dx12`, `vulkan` oder `gl` lässt sich das Backend bei Bedarf selbst festlegen.
-
-## 🗺️ Roadmap
-
-- [x] Pull Requests in der Git-Ansicht
-- [x] Slash-Befehle mit eigenen Dialogen, @-Dateien, Oberfläche auf Deutsch/Englisch
-- [x] Datei-Baum und Diff-Ansicht direkt im Chat
-- [x] Abo-Limits, Modell- und Modus-Menü, interaktive Plan- und Berechtigungskarten
-- [ ] Parallele Agents, Review-Ansicht, andere Anbieter (siehe `docs/AUDIT-UND-ROADMAP.md`)
-- [ ] Konfigurierbare Tastenkürzel
-- [ ] Unterstützung für macOS und Linux
-
-## 🤝 Mitmachen
-
-Issues und Pull Requests sind willkommen. Bitte vor einem PR `cargo test` ausführen.
-
----
-
-<div align="center">
-Gebaut mit Rust 🦀 und Claude.
-</div>
+Issues und Pull Requests sind willkommen. Bitte vor einem Pull Request `cargo test` ausführen.

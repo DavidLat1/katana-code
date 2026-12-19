@@ -7,7 +7,20 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Added
+- Tabs: several sessions side by side, `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+W`.
+- Automatic short titles for new sessions.
+- Freely assignable keyboard shortcuts with conflict detection.
+- OpenAI-compatible providers with API keys: OpenRouter, OpenAI, Google Gemini, Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Cerebras, custom endpoints, plus local Ollama and LM Studio.
+- Codex CLI and Google Antigravity as backends, signed in through their official CLIs.
+- Conversation handover when switching to a different provider.
+- Settings with side navigation and separate pages.
+- Grouped tool calls, a live status line, thinking duration and vector icons in tool cards.
+- Code blocks with header bar, copy confirmation and line wrap toggle.
+- Draft per session, Continue button for cut-off answers, New reply pill when scrolled up, collapsed long messages.
+- Font fallback for Chinese, Japanese and Korean text.
 - Plan usage limits like the Claude app: ring in sidebar and composer, warning from 80 %, blocked send at the limit, `/usage` with bars and reset times.
 - Model menu in the composer with search and effort, mode menu with Auto mode, `Shift+Tab` cycles the mode.
 - Plan approval card, AskUserQuestion with option buttons, permission cards with three answers, keys and diff preview.
@@ -21,6 +34,8 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 - Duration, tokens and cost under each answer.
 
 ### Changed
+- Refined chat typography: semibold and real italic faces, headings, lists and inline code.
+- README rewritten.
 - Model, mode and stop use the CLI control protocol: no restart, prompt cache kept.
 - Chat mode runs in default mode with write tools blocked instead of plan mode.
 
@@ -30,6 +45,10 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 - Sessions are saved during long answers.
 - Greeting uses the real local time.
 - The context gauge uses the last request and the model's real context window.
+
+### Security
+- API keys are only sent over HTTPS or to a server on the local machine.
+- Codex runs read-only and Antigravity in plan mode in Chat mode.
 
 ## [0.2.0] - 2026-12-19
 
