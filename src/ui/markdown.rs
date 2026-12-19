@@ -714,7 +714,7 @@ mod sample {
         for (n, (tool, inp)) in [("Read", serde_json::json!({"file_path":"notizen/lissabon.md"})), ("Read", serde_json::json!({"file_path":"notizen/portugal.md"})), ("Grep", serde_json::json!({"pattern":"Tram"})), ("Bash", serde_json::json!({"command":"ls notizen"}))].into_iter().enumerate() {
             r2.blocks.push(Block::Tool { id: format!("t{n}"), name: tool.into(), input: inp, output: Some("ok".into()), is_error: false });
         }
-        r2.blocks.push(Block::Assistant("Ein paar Klassiker:\n\n- **Alfama** zu Fuß erkunden\n- Tram `28` nehmen\n- Sonnenuntergang am *Miradouro da Graça*".into()));
+        r2.blocks.push(Block::Assistant("Ein paar Klassiker:\n\n- **Alfama** zu Fuß erkunden\n- Tram `28` nehmen\n- Sonnenuntergang am *Miradouro da Graça* 🌅\n\nGuten Weg: 一路顺风 · よい旅を · 좋은 여행 되세요".into()));
         crate::store::sessions::Store::open_default().save(&r2).unwrap();
     }
 }
@@ -722,3 +722,4 @@ mod sample {
 // change 003 - Hilfstest gen_sample_session legt eine Beispiel-Session fuer Screenshots an
 // change 004 - Beispiel-Session mit Denkblock und Tool-Aufrufen
 // change 005 - Codebloecke mit eigener Kopfzeile, Kopieren mit Haken fuer 2 s und umschaltbarem Zeilenumbruch
+// change 006 - Beispiel mit Emoji und CJK-Zeichen

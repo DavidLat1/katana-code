@@ -104,6 +104,10 @@ fn load_fonts(ctx: &egui::Context) {
     let italic_ok = add("segoeitalic", "segoeuii.ttf");
     let semi_italic_ok = add("segoesemiitalic", "seguisbi.ttf");
     let sym = add("segoesym", "seguisym.ttf");
+    // CJK als letzter Fallback, damit chinesische, japanische und koreanische Zeichen nicht als Kästchen erscheinen
+    let cjk = add("cjk", "msyh.ttc");
+    let korean = add("korean", "malgun.ttf");
+    let tail: Vec<&str> = [("cjk", cjk), ("korean", korean)].into_iter().filter(|x| x.1).map(|x| x.0).collect();
     if sans {
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
     }
@@ -118,11 +122,16 @@ fn load_fonts(ctx: &egui::Context) {
         fonts.families.entry(FontFamily::Proportional).or_default().push("segoeemoji".into());
         fonts.families.entry(FontFamily::Monospace).or_default().push("segoeemoji".into());
     }
+    for k in &tail {
+        fonts.families.entry(FontFamily::Proportional).or_default().push((*k).into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push((*k).into());
+    }
     let mut fam = |name: FontFamily, keys: &[(&str, bool)]| {
         let mut v: Vec<String> = keys.iter().filter(|(_, ok)| *ok).map(|(k, _)| k.to_string()).collect();
         if sans { v.push("segoe".into()); }
         if sym { v.push("segoesym".into()); }
         if emoji { v.push("segoeemoji".into()); }
+        v.extend(tail.iter().map(|k| k.to_string()));
         fonts.families.insert(name, v);
     };
     fam(bold(), &[("segoesemi", semi_ok), ("segoebold", bold_ok)]);
@@ -238,3 +247,4 @@ pub fn snapped_pad(ui: &egui::Ui, pad: f32) -> f32 {
 // change 005 - snap und snapped_pad - zentrierte Spalten auf ganze Pixel
 // change 006 - Halbfett statt Fett, echte Kursivschnitte fuer den Chat
 // change 007 - ungenutzten flat_button entfernt
+// change 008 - CJK-Fallback: Microsoft YaHei und Malgun Gothic fuer asiatische Zeichen
