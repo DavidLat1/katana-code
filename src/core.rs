@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-pub type SessionId = String;
+
 
 /// Wie wird mit dem Modell gesprochen?
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -140,7 +140,7 @@ impl SessionConfig {
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     /// CLI/API hat Session-ID vergeben (fuer --resume).
-    SessionInit { session_id: String, model: String, tools: Vec<String>, slash_commands: Vec<String> },
+    SessionInit { session_id: String, model: String, #[allow(dead_code)] tools: Vec<String>, slash_commands: Vec<String> },
     TextDelta(String),
     ThinkingDelta(String),
     ToolUse { id: String, name: String, input: serde_json::Value },
@@ -178,6 +178,7 @@ pub enum UiEvent {
 pub enum BackendCmd {
     UserMessage(String),
     Interrupt,
+    #[allow(dead_code)]
     PermissionAnswer { id: String, allow: bool },
     Shutdown,
     /// Modell ohne Neustart wechseln ("" = Standard).
@@ -236,7 +237,11 @@ pub struct SessionRecord {
     /// Turn-Enden im CLI-Verlauf: (Anzahl Blöcke an dieser Stelle, uuid der letzten Nachricht).
     #[serde(default)]
     pub turn_uuids: Vec<(usize, String)>,
+    /// Statistik je Turn: (Anzahl Blöcke am Turn-Ende, Dauer ms, Output-Tokens, Kosten USD).
+    #[serde(default)]
+    pub turn_stats: Vec<(usize, u64, u64, f64)>,
 }
 // change 001 - SessionConfig chat_only und Token-Zaehler in SessionRecord
 // change 002 - Control-Protokoll: PermissionMode Auto und DontAsk, RateLimitInfo, ModelInfo, CommandInfo, PermissionReply, neue UiEvents und BackendCmds
 // change 003 - resume_at fuer Bearbeiten ab einer Nachricht, MessageUuid-Event, turn_uuids im SessionRecord
+// change 004 - Turn-Statistik im SessionRecord, unbenutzten Typ entfernt

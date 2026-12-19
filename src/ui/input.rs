@@ -512,7 +512,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
                 egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(6).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if let Some(tex) = &a.thumb {
-                            let s = tex.size_vec2();
+                            let s = tex.resolution_vec2();
                             let k = 44.0 / s.x.max(s.y).max(1.0);
                             ui.add(egui::Image::new((tex.id(), s * k)).corner_radius(6)).on_hover_ui(|ui| { ui.add(egui::Image::new((tex.id(), s * (240.0 / s.x.max(s.y).max(1.0))))); });
                         }

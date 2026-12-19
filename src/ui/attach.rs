@@ -79,7 +79,7 @@ pub fn from_path(ctx: &egui::Context, path: &Path) -> Result<Attachment, String>
 
 /// Bild aus der Zwischenablage (Strg+V), z. B. ein Screenshot.
 pub fn from_color_image(ctx: &egui::Context, ci: &egui::ColorImage, n: usize) -> Result<Attachment, String> {
-    let [w, h] = ci.size();
+    let [w, h] = ci.resolution();
     let mut rgba = Vec::with_capacity(w * h * 4);
     for c in ci.pixels() { rgba.extend_from_slice(&c.to_srgba_unmultiplied()); }
     let buf = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("Ungültiges Bild in der Zwischenablage")?;

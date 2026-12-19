@@ -68,7 +68,7 @@ pub fn show(ctx: &egui::Context, st: &mut PaletteState) -> Option<Cmd> {
         st.sel = st.sel.min(list.len() - 1);
     }
     let mut chosen = if enter { list.get(st.sel).map(|e| e.0) } else { None };
-    let resp = egui::Modal::new(egui::Id::new("kt_palette")).show(ctx, |ui| {
+    let resp = egui::Modal::new(egui::Id::unique("kt_palette")).show(ctx, |ui| {
         let p = pal_ui(ui);
         ui.set_width(480.0);
         let r = ui.add(egui::TextEdit::singleline(&mut st.query).hint_text(t("Befehl suchen …", "Search commands …")).desired_width(f32::INFINITY));

@@ -69,11 +69,12 @@ pub fn new_record(cfg: SessionConfig) -> SessionRecord {
         blocks: Vec::new(),
         created_unix: t,
         updated_unix: t,
-        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids: vec![],
+        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids: vec![], turn_stats: vec![],
     }
 }
 
 /// Gruppierung nach Projekt (cwd); Gruppen und Eintraege nach Aktualitaet absteigend.
+#[allow(dead_code)]
 pub fn group_by_project(entries: Vec<IndexEntry>) -> Vec<(PathBuf, Vec<IndexEntry>)> {
     let mut map: HashMap<PathBuf, Vec<IndexEntry>> = HashMap::new();
     for e in entries { map.entry(e.cwd.clone()).or_default().push(e); }
@@ -170,6 +171,7 @@ impl Store {
     }
 
     /// Lokale + importierbare Claude-CLI-Sessions (CLI-Sessions, die schon lokal fortgesetzt wurden, werden nicht doppelt gelistet).
+    #[allow(dead_code)]
     pub fn list_all(&self) -> Vec<IndexEntry> {
         let mut local = self.list_index();
         merge_cli(&mut local, list_cli_index());
@@ -198,7 +200,7 @@ impl SessionRecord {
             blocks: self.blocks.iter().find(|b| matches!(b, Block::User(_))).cloned().into_iter().collect(),
             created_unix: 0,
             updated_unix: 0,
-            total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids: vec![],
+            total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids: vec![], turn_stats: vec![],
         }
     }
 }
@@ -388,7 +390,7 @@ pub fn import_cli(id: &str) -> anyhow::Result<SessionRecord> {
         blocks,
         created_unix: first_ts.unwrap_or(mtime),
         updated_unix: last_ts.unwrap_or(mtime),
-        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids,
+        total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids, turn_stats: vec![],
     };
     auto_title(&mut rec);
     Ok(rec)
@@ -474,3 +476,4 @@ mod tests {
 // change 002 - Token-Zaehler und chat_only im Index
 // change 003 - CLI-Session-ID im Index, merge_cli fuer die Seitenleiste, abgebrochene Anfragen nicht als Titel
 // change 004 - Turn-uuids beim CLI-Import merken - fuer Nachricht bearbeiten
+// change 005 - Turn-Statistik

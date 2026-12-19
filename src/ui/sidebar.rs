@@ -379,7 +379,7 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
     }
     // ⋯-Knopf: klickbar, öffnet dasselbe Menü wie der Rechtsklick
     let dots_rect = egui::Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(24.0, 24.0));
-    let dots = ui.interact(dots_rect, ui.id().with(("dots", &s.id)), Sense::click());
+    let dots = ui.interact(dots_rect, ui.scope_id().with(("dots", &s.id)), Sense::click());
     let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&dots));
     if !s.running && (resp.hovered() || dots.hovered() || menu_open) {
         if dots.hovered() { ui.painter().rect_filled(dots_rect, 6, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }

@@ -354,6 +354,7 @@ pub fn user_message_images_line(text: &str, images: &[(String, String)]) -> Stri
 }
 
 /// JSON-Zeile fuer die Antwort auf eine Permission-Anfrage.
+#[cfg(test)]
 pub fn permission_response_line(request_id: &str, allow: bool, input: &Value) -> String {
     permission_reply_line(&PermissionReply { id: request_id.into(), allow, ..Default::default() }, input, &Value::Null)
 }
@@ -510,6 +511,7 @@ pub fn spawn(cfg: SessionConfig, ui_tx: EventTx, repaint: RepaintFn, rt: &tokio:
         // eigene offene Control-Requests: id -> subtype
         let mut pending_ctrl: HashMap<String, String> = HashMap::new();
         let mut req_n = 0u64;
+        #[allow(unused_assignments)]
         let mut st = ParseState::default();
         let mut evs: Vec<UiEvent> = Vec::new();
         let mut turn_active = false;
@@ -929,3 +931,4 @@ mod tests {
 // change 002 - Test an chat_only angepasst
 // change 003 - Control-Protokoll: initialize, interrupt ohne Prozess-Kill, set_model, set_permission_mode, set_max_thinking_tokens, get_usage - rate_limit_event, Kontext aus message_start, Subagent-Tools, compact_boundary, Roh-Log KATANA_LOG_RAW, erweiterte Permission-Antworten, Bilder, Effort und disallowedTools, CLI-Pfad aus den Einstellungen
 // change 004 - MessageUuid aus assistant- und user-Zeilen, --resume-session-at mit --fork-session fuer Nachricht bearbeiten
+// change 005 - Aufraeumen: Testhilfe nur in Tests

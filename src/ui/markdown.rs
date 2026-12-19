@@ -376,7 +376,7 @@ pub fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette, id_salt: usi
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(if lang.is_empty() { "text" } else { lang.as_str() }).small().color(p.dim));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let id = ui.id().with(("copied", id_salt, n));
+                            let id = ui.scope_id().with(("copied", id_salt, n));
                             let copied_at: Option<f64> = ui.data(|d| d.get_temp(id));
                             let now = ui.input(|i| i.time);
                             let recently = copied_at.is_some_and(|t| now - t < 1.5);

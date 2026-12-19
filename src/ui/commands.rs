@@ -70,8 +70,6 @@ pub struct Check { pub name: String, pub ok: bool, pub detail: String }
 
 pub enum Modal {
     Help,
-    Model,
-    Permissions,
     Usage,
     Context,
     Status,
@@ -80,12 +78,11 @@ pub enum Modal {
     Memory { path: PathBuf, text: String, existed: bool },
     Mcp(Option<String>),
     Agents(Vec<(String, String)>),
+    #[allow(dead_code)]
     Info { title: String, body: String },
 }
 
 pub enum ModalAction {
-    SetModel(String),
-    SetPermission(PermissionMode),
     Open(String),
     SaveMemory(PathBuf, String),
     RefreshUsage,
@@ -113,6 +110,8 @@ pub struct ModalData<'a> {
     pub is_api: bool,
     /// Tatsächliches Modell (für Kontextgröße).
     pub actual_model: &'a str,
+    /// Abo-Art laut CLI (pro, max …).
+    pub plan: Option<&'a str>,
 }
 
 
@@ -144,8 +143,7 @@ pub fn show(ctx: &egui::Context, modal: &mut Option<Modal>, d: &ModalData) -> Ve
         ui.set_width(520.0);
         let title = match m {
             Modal::Help => t("Befehle & Tastenkürzel", "Commands & shortcuts").to_string(),
-            Modal::Model => t("Modell wählen", "Choose model").to_string(),
-            Modal::Permissions => t("Berechtigungen", "Permissions").to_string(),
+
             Modal::Usage => t("Nutzung", "Usage").to_string(),
             Modal::Context => t("Kontextfenster", "Context window").to_string(),
             Modal::Status => "Status".to_string(),
@@ -177,25 +175,9 @@ pub fn show(ctx: &egui::Context, modal: &mut Option<Modal>, d: &ModalData) -> Ve
                     ui.label(RichText::new(t("Tipp: / tippen, mit Tab vervollständigen und Argumente weiterschreiben. @ fügt Dateien aus dem Projekt ein.", "Tip: type /, complete with Tab and keep typing arguments. @ inserts project files.")).color(p.dim).size(12.5));
                 });
             }
-            Modal::Model => {
-                for (name, de, en) in [
-                    ("opus", "Stärkstes Modell für komplexe Aufgaben", "Most capable, for complex work"),
-                    ("sonnet", "Schnell und stark – beste Balance", "Fast and strong – best balance"),
-                    ("haiku", "Am schnellsten, für einfache Aufgaben", "Fastest, for simple tasks"),
-                    ("claude-opus-5-5", "Opus 5.5 (feste Version)", "Opus 5.5 (pinned)"),
-                    ("claude-sonnet-5-5", "Sonnet 5.5 (feste Version)", "Sonnet 5.5 (pinned)"),
-                    ("claude-haiku-5-5", "Haiku 5.5 (feste Version)", "Haiku 5.5 (pinned)"),
-                ] {
-                    if choice(ui, name, t(de, en), d.model == name) { out.push(ModalAction::SetModel(name.into())); close = true; }
-                }
-            }
-            Modal::Permissions => {
-                for m2 in super::settings_view::PERM_MODES {
-                    if choice(ui, perm_label(&m2), super::settings_view::perm_desc(&m2), *d.perm == m2) { out.push(ModalAction::SetPermission(m2)); close = true; }
-                }
-            }
             Modal::Usage => {
-                ui.label(RichText::new(if d.is_api { t("API-LIMITS", "API LIMITS") } else { t("ABO-LIMITS", "PLAN LIMITS") }).size(12.0).strong().color(p.dim));
+                let head = if d.is_api { t("API-LIMITS", "API LIMITS").to_string() } else if let Some(pl) = d.plan { format!("{} · {}", t("ABO-LIMITS", "PLAN LIMITS"), pl.to_uppercase()) } else { t("ABO-LIMITS", "PLAN LIMITS").to_string() };
+                ui.label(RichText::new(head).size(12.0).strong().color(p.dim));
                 ui.add_space(4.0);
                 let list = super::usage::sorted(d.limits);
                 if list.is_empty() {
@@ -386,3 +368,4 @@ mod tests {
 
 // change 001 - commands.rs: Slash-Befehle mit Beschreibung und eigenen Dialogen (Hilfe, Modell, Berechtigungen, Nutzung, Kontext, Status, Doctor, Resume, CLAUDE.md, MCP, Agents)
 // change 002 - Nutzung mit Abo-Limits und Reset-Zeiten, Kosten im API-Modus, Kontextfenster je Modell, Modi aus settings_view
+// change 003 - alte Modell- und Berechtigungs-Dialoge entfernt (ersetzt durch die Popups im Composer)

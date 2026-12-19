@@ -591,6 +591,13 @@ impl App {
                 self.modal = Some(Modal::Memory { existed: text.is_ok(), text: text.unwrap_or_default(), path });
             }
             "/resume" => self.modal = Some(Modal::Resume(String::new())),
+            "/thinking" => {
+                let a = args.trim().to_lowercase();
+                let tokens = if a.is_empty() || a == "off" || a == "aus" || a == "0" { None } else { a.trim_end_matches('k').parse::<u32>().ok().map(|n| if a.ends_with('k') { n * 1000 } else { n }) };
+                self.live[idx].send_cmd(BackendCmd::SetThinking(tokens));
+                let msg = match tokens { Some(n) => format!("{} {n}", t("Denk-Budget:", "Thinking budget:")), None => t("Denk-Budget: Standard", "Thinking budget: default").to_string() };
+                self.toasts.info(&ctx, msg);
+            }
             "/rename" => {
                 if args.is_empty() { self.input.text = "/rename ".into(); self.input.focus_next = true; }
                 else { let l = &mut self.live[idx]; l.rec.title = args.to_string(); l.dirty = true; self.index_dirty = true; self.toasts.info(&ctx, t("Umbenannt", "Renamed")); }
@@ -723,6 +730,7 @@ impl App {
         let mut restart: Vec<usize> = vec![];
         let mut infos: Vec<String> = vec![];
         let mut notices: Vec<(String, String)> = vec![];
+        let mut plan: Option<String> = None;
         let mut new_models: Option<Vec<ModelInfo>> = None;
         for (li, l) in self.live.iter_mut().enumerate() {
             let Some(rx) = &l.rx else { continue };
@@ -734,13 +742,15 @@ impl App {
                         if !model.is_empty() { l.actual_model = model; }
                     }
                     UiEvent::RateLimit(r) => limits.push(r),
-                    UiEvent::Capabilities { models, commands, .. } => {
+                    UiEvent::Capabilities { models, commands, subscription } => {
                         l.commands = commands;
+                        if let Some(s) = subscription.filter(|s| !s.is_empty()) { plan = Some(s); }
                         if !models.is_empty() { new_models = Some(models); }
                     }
                     UiEvent::ModeChanged(m) => if l.rec.cfg.permission_mode != m { l.rec.cfg.permission_mode = m; },
                     UiEvent::ModelChanged(m) => l.actual_model = m,
-                    UiEvent::ControlFailed { subtype, .. } => {
+                    UiEvent::ControlFailed { subtype, error } => {
+                        if !error.is_empty() && subtype != "get_usage" { infos.push(format!("Fehler: {subtype}: {error}")); }
                         if matches!(subtype.as_str(), "set_model" | "set_permission_mode" | "set_max_thinking_tokens") {
                             if l.running { l.pending_restart = true; } else { restart.push(li); }
                         }
@@ -766,7 +776,10 @@ impl App {
                         l.perms.push_back(chat::PermissionView { id, tool, input });
                     }
                     UiEvent::MessageUuid(u) => l.last_uuid = Some(u),
-                    UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, .. } => {
+                    UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, duration_ms } => {
+                        let n = l.rec.blocks.len();
+                        l.rec.turn_stats.retain(|s| s.0 != n);
+                        l.rec.turn_stats.push((n, duration_ms, output_tokens, cost_usd.unwrap_or(0.0)));
                         let last = l.rec.blocks.iter().rev().find_map(|b| if let Block::Assistant(a) = b { Some(a.as_str()) } else { None }).unwrap_or("");
                         notices.push((format!("✓ {}", sidebar::display_title(&l.rec.title)), ui::tray::short(last, 120)));
                         if let Some(u) = l.last_uuid.take() {
@@ -790,6 +803,7 @@ impl App {
         }
         if notify { self.notify = true; self.quick_at = None; }
         self.notices.extend(notices);
+        if let Some(pl) = plan { if self.settings.plan.as_deref() != Some(pl.as_str()) { self.settings.plan = Some(pl); self.settings_dirty = true; } }
         // Warteschlange: nächste Nachricht senden, sobald der Turn fertig ist
         let ready: Vec<usize> = self.live.iter().enumerate().filter(|(_, l)| !l.running && !l.queue.is_empty() && l.perms.is_empty()).map(|(i, _)| i).collect();
         for i in ready {
@@ -1221,6 +1235,7 @@ impl eframe::App for App {
                         self.chat.set_session(&l.rec.id);
                         self.chat.font_size = self.settings.font_size;
                         self.chat.chat_only = l.rec.cfg.chat_only;
+                        self.chat.turn_stats.clone_from(&l.rec.turn_stats);
                         chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perms.front(), &l.subs);
                     });
                 }
@@ -1238,10 +1253,7 @@ impl eframe::App for App {
                     l.send_cmd(BackendCmd::PermissionReplyCmd(r));
                     if let Some(m) = mode { self.set_perm(idx, m); }
                 }
-                chat::ChatAction::Permission { id, allow } => {
-                    let l = &mut self.live[idx]; l.perms.retain(|p| p.id != id);
-                    if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::PermissionAnswer { id, allow }); }
-                }
+
                 // a suggestion ending in a space is a sentence starter: put it in the composer
                 chat::ChatAction::Suggest(tx) => if tx.ends_with(' ') { self.input.text = tx; self.input.focus_next = true; } else { self.send(tx); },
                 chat::ChatAction::Retry => {
@@ -1426,13 +1438,12 @@ impl eframe::App for App {
                 model: &l.rec.cfg.model, perm: &l.rec.cfg.permission_mode, backend: settings_view::backend_label(&l.rec.cfg.backend),
                 tokens_in: l.rec.tokens_in, tokens_out: l.rec.tokens_out, turns: l.rec.turns, last_context: l.rec.last_context,
                 total_tokens, sessions: &items, session_id: &l.rec.id, cli_session: l.rec.cli_session_id.as_deref(), cwd: &l.rec.cfg.cwd, title: &l.rec.title,
-                limits: &self.settings.limits_cache, cost_usd: l.rec.total_cost_usd, is_api: l.rec.cfg.backend == BackendKind::Api, actual_model: &l.actual_model,
+                limits: &self.settings.limits_cache, cost_usd: l.rec.total_cost_usd, is_api: l.rec.cfg.backend == BackendKind::Api, actual_model: &l.actual_model, plan: self.settings.plan.as_deref(),
             };
             let acts = commands::show(ui.ctx(), &mut self.modal, &data);
             for a in acts {
                 match a {
-                    commands::ModalAction::SetModel(m) => self.set_model(idx, m),
-                    commands::ModalAction::SetPermission(m) => self.set_perm(idx, m),
+
                     commands::ModalAction::Open(id) => self.select_session(&id),
                     commands::ModalAction::SaveMemory(path, text) => match std::fs::write(&path, text) {
                         Ok(_) => self.toasts.info(ui.ctx(), t("CLAUDE.md gespeichert", "CLAUDE.md saved")),
@@ -1512,3 +1523,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 023 - rechte Seitenleiste mit Aenderungen und Dateibaum, Branch und Aenderungsanzahl unter dem Composer, Strg+Shift+D
 // change 024 - Tray-Symbol mit Status, Windows-Benachrichtigungen, Befehlspalette Strg+Shift+P, Design wie Windows, App-Symbol
 // change 025 - Einrichtungskarte beim ersten Start, CLI-Pfad waehlen und testen, globale CLAUDE.md, Sessions loeschen und CLI-Sessions zurueckholen
+// change 026 - Turn-Statistik unter Antworten, Abo-Art aus der CLI, Fehler von Control-Requests als Hinweis, /thinking, toter Code entfernt

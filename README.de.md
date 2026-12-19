@@ -11,7 +11,7 @@ Geschrieben in Rust. Kein Electron, kein Browser, kein Ballast.
 ![egui](https://img.shields.io/badge/UI-egui%200.38-262624)
 ![Plattform](https://img.shields.io/badge/Plattform-Windows-0078D4?logo=windows&logoColor=white)
 ![Renderer](https://img.shields.io/badge/Renderer-DX12%20%2F%20wgpu-5E5CE6)
-![Tests](https://img.shields.io/badge/Tests-36%20bestanden-7FC88A)
+![Tests](https://img.shields.io/badge/Tests-55%20bestanden-7FC88A)
 
 </div>
 
@@ -30,7 +30,12 @@ Die Oberfläche ist an die warme, ruhige Optik von Claude angelehnt, läuft aber
 | 💬 **Chat und Code** | Umschalter oben in der Seitenleiste: *Code* arbeitet in einem Projektordner mit eigener Session-Liste, *Chat* ist ein reines Gespräch ohne Dateizugriff. |
 | ⌨️ **Alle Claude-Code-Befehle** | 27 Slash-Befehle mit eigenen Dialogen (`/usage`, `/context`, `/model`, `/permissions`, `/doctor`, `/memory`, `/resume`, `/review`, …). `/` tippen, weiterschreiben, mit `Tab` vervollständigen. |
 | 📎 **@-Dateien** | `@` öffnet eine Dateisuche, oder Dateien einfach aufs Fenster ziehen. |
-| 🔢 **Tokens statt Dollar** | Jede Session zeigt ihren Token-Verbrauch; `/usage` und `/context` schlüsseln ihn auf, mit Kontext-Anzeige. |
+| 📊 **Abo-Limits wie in der Claude-App** | 5-Stunden- und Wochenlimit als Ring in Seitenleiste und Eingabefeld, Warnung ab 80 %, Reset-Zeiten, `/usage` mit Balken. |
+| 🧠 **Modell und Modus direkt im Eingabefeld** | Modell-Menü mit Suche und Denkaufwand (`Strg+Shift+I`), Modus-Menü Manuell / Edits automatisch / Plan / Auto / Ohne Rückfrage (`Strg+Shift+M`, `Shift+Tab` wechselt). Ohne Neustart der CLI. |
+| ✅ **Interaktive Karten** | Plan-Bestätigung mit gerendertem Markdown, Multiple-Choice-Fragen, Berechtigungskarten mit Diff-Vorschau und Tasten `1`/`2`/`3`. |
+| 📝 **Reicher Chat** | Tabellen, klickbare Links, Syntax-Highlighting, angeheftete Aufgabenliste, Subagent-Fortschritt, Warteschlange, Bearbeiten und Retry mit echtem Zurückspulen der CLI, Bild-Anhänge (`Strg+V`). |
+| 🗂️ **Änderungen und Dateien** | Rechte Seitenleiste (`Strg+Shift+D`) mit allen geänderten Dateien, Diff und Verwerfen, dazu ein Dateibaum. Branch und Änderungsanzahl unter dem Eingabefeld. |
+| 🔔 **Windows-Integration** | Tray-Status, Windows-Benachrichtigungen, wenn Claude fertig ist oder fragt, Befehlspalette (`Strg+Shift+P`), Design folgt Windows. |
 | 🌍 **Deutsch und Englisch** | Die ganze Oberfläche ist in den Einstellungen umschaltbar. |
 | 🪟 **macOS-Titelleiste** | Eigene Fensterleiste mit rot/gelb/grünen Ampel-Punkten statt der Windows-Standardleiste. Ziehen zum Verschieben, Doppelklick zum Maximieren. |
 | 💬 **Zwei Backends** | **CLI-Modus** nutzt dein Claude-Abo über die `claude`-CLI. **API-Modus** spricht direkt mit der Anthropic-API und bringt eigene Tools mit. |
@@ -40,7 +45,7 @@ Die Oberfläche ist an die warme, ruhige Optik von Claude angelehnt, läuft aber
 | 🤖 **Commit-Nachrichten per KI** | Ein Klick, und Claude schreibt die Commit-Nachricht aus deinem Diff. |
 | 🚀 **Repo auf GitHub erstellen** | Mit `/create_repo` wird aus dem Projektordner ein GitHub-Repo, inklusive Push (über `gh`). |
 | 💾 **Alles bleibt gespeichert** | Sessions, Fenstergröße und -position, Maximiert-Status, Seitenleisten-Breite, Theme, Schriftgröße, Modell und Backend. |
-| 🌗 **Dunkel und Hell** | Zwei sorgfältig abgestimmte Paletten, Schriftgröße stufenlos einstellbar. |
+| 🌗 **Dunkel, Hell oder wie Windows** | Zwei sorgfältig abgestimmte Paletten, Schriftgröße stufenlos einstellbar. |
 | 🔑 **Sicherer API-Key** | Der Key liegt in der Windows-Anmeldeinformationsverwaltung, nicht in einer Klartextdatei. |
 
 ## 🖥️ Bedienung
@@ -55,6 +60,13 @@ Die Oberfläche ist an die warme, ruhige Optik von Claude angelehnt, läuft aber
 | `Strg` + `,` | Einstellungen |
 | `Strg` + `Shift` + `G` | Git-Ansicht |
 | `Strg` + `K` | Sessions durchsuchen |
+| `Strg` + `Shift` + `P` | Befehlspalette |
+| `Strg` + `Shift` + `I` / `E` / `M` | Modell, Denkaufwand, Modus |
+| `Shift` + `Tab` | Modus wechseln (Manuell → Edits → Plan → Auto) |
+| `Strg` + `Shift` + `D` | Änderungen und Dateien |
+| `Strg` + `V` | Bild aus der Zwischenablage anhängen |
+| `↑` / `↓` | Frühere Eingaben (leeres Eingabefeld) |
+| `1` / `2` / `3`, `Enter`, `Esc` | Rückfrage beantworten |
 | `Strg` + `+` / `-` / `0` | Schriftgröße |
 | `Esc` | Claude stoppen |
 | `Tab` | `/`-Befehl oder `@`-Datei vervollständigen |
@@ -82,7 +94,7 @@ Im CLI-Modus stehen zusätzlich alle Befehle der installierten `claude`-CLI zur 
 
 ## 📦 Download
 
-Die fertige `katana-code-v0.1.0-windows-x64.exe` gibt es unter [**Releases**](https://github.com/DavidLat1/katana-code/releases/latest). Die Datei ist nicht signiert, daher zeigt Windows SmartScreen eventuell eine Warnung („Weitere Informationen“ → „Trotzdem ausführen“).
+Die fertige `katana-code-v0.2.0-windows-x64.exe` gibt es unter [**Releases**](https://github.com/DavidLat1/katana-code/releases/latest). Die Datei ist nicht signiert, daher zeigt Windows SmartScreen eventuell eine Warnung („Weitere Informationen“ → „Trotzdem ausführen“).
 
 ## 🚀 Loslegen
 
@@ -110,7 +122,7 @@ Der erste Release-Build dauert einige Minuten, danach geht es schnell.
 cargo test
 ```
 
-Die 36 Tests decken u. a. den SSE-Parser, den CLI-Stream-Parser, die Tool-Berechtigungen und Pfadgrenzen, die Git-Operationen (inklusive Push/Pull gegen ein lokales Remote) sowie Speichern und Laden von Sessions ab.
+Die 55 Tests decken u. a. den SSE-Parser, den CLI-Stream-Parser und das Control-Protokoll (Limits, Nutzung, initialize, Zurückspulen), die Tool-Berechtigungen und Pfadgrenzen, Markdown, das Verkleinern von Bildern, die Git-Operationen (inklusive Push/Pull gegen ein lokales Remote) sowie Speichern und Laden von Sessions ab.
 
 ## 🏗️ Architektur
 
@@ -131,14 +143,21 @@ src/
 └── ui/
     ├── titlebar.rs    macOS-Titelleiste
     ├── sidebar.rs     Sessions nach Projekt gruppiert, Suche, Kontextmenü
-    ├── chat.rs        Markdown, Code-Blöcke, Tool-Karten, Berechtigungsdialog
-    ├── input.rs       Eingabe, Slash-Palette, Modell-/Backend-Auswahl
+    ├── chat.rs        Chatliste, Tool-Karten, Plan-/Frage-/Berechtigungskarten
+    ├── markdown.rs    Markdown-Parser, Tabellen, Links, Syntax-Highlighting
+    ├── input.rs       Eingabefeld, Slash-Palette, Modell- und Modus-Menü
+    ├── usage.rs       Abo-Limits: Ring, Balken, Banner
+    ├── side_panel.rs  Änderungen und Dateibaum
+    ├── attach.rs      Bild-Anhänge
+    ├── palette.rs     Befehlspalette
+    ├── tray.rs        Tray-Symbol und Windows-Benachrichtigungen
+    ├── onboarding.rs  Einrichtung beim ersten Start
     ├── git_panel.rs   Git-Ansicht
     ├── settings_view.rs
     └── theme.rs       Paletten, Fonts, Widgets
 ```
 
-**Technik:** Rust (Edition 2024), [egui/eframe](https://github.com/emilk/egui) für die Oberfläche, `wgpu` mit DX12 als Renderer, `tokio` und `reqwest` für Streaming und Prozesse, `egui_commonmark` für Markdown, `keyring` für den Schlüsselbund.
+**Technik:** Rust (Edition 2024), [egui/eframe](https://github.com/emilk/egui) für die Oberfläche, `wgpu` mit DX12 als Renderer, `tokio` und `reqwest` für Streaming und Prozesse, ein eigener kleiner Markdown-Parser, `image` für Anhänge, `keyring` für den Schlüsselbund.
 
 **Design-Prinzipien**
 
@@ -168,7 +187,9 @@ Sicherheitslücke gefunden? Bitte als [Issue](https://github.com/DavidLat1/katan
 
 - [x] Pull Requests in der Git-Ansicht
 - [x] Slash-Befehle mit eigenen Dialogen, @-Dateien, Oberfläche auf Deutsch/Englisch
-- [ ] Datei-Baum und Diff-Ansicht direkt im Chat
+- [x] Datei-Baum und Diff-Ansicht direkt im Chat
+- [x] Abo-Limits, Modell- und Modus-Menü, interaktive Plan- und Berechtigungskarten
+- [ ] Parallele Agents, Review-Ansicht, andere Anbieter (siehe `docs/AUDIT-UND-ROADMAP.md`)
 - [ ] Konfigurierbare Tastenkürzel
 - [ ] Unterstützung für macOS und Linux
 

@@ -11,7 +11,7 @@ Written in Rust. No Electron, no browser, no bloat.
 ![egui](https://img.shields.io/badge/UI-egui%200.38-262624)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)
 ![Renderer](https://img.shields.io/badge/Renderer-DX12%20%2F%20wgpu-5E5CE6)
-![Tests](https://img.shields.io/badge/Tests-36%20passing-7FC88A)
+![Tests](https://img.shields.io/badge/Tests-55%20passing-7FC88A)
 
 </div>
 
@@ -30,7 +30,12 @@ The interface follows the warm, calm look of Claude, yet runs completely nativel
 | 💬 **Chat and Code** | Switch at the top of the sidebar: *Code* works in a project folder with its own session list, *Chat* is a plain conversation without file access. |
 | ⌨️ **Every Claude Code command** | 27 slash commands with their own dialogs (`/usage`, `/context`, `/model`, `/permissions`, `/doctor`, `/memory`, `/resume`, `/review`, …). Type `/`, keep typing, complete with `Tab`. |
 | 📎 **@ file mentions** | Type `@` for a fuzzy file picker, or drop files onto the window. |
-| 🔢 **Tokens instead of dollars** | Every session shows its token usage; `/usage` and `/context` break it down with a context gauge. |
+| 📊 **Plan limits like the Claude app** | 5-hour and weekly limit as a ring in the sidebar and composer, warning from 80 %, reset times, `/usage` with bars. |
+| 🧠 **Model and mode right in the composer** | Model menu with search and effort (`Ctrl+Shift+I`), mode menu Manual / Accept edits / Plan / Auto / Bypass (`Ctrl+Shift+M`, `Shift+Tab` cycles). Switching never restarts the CLI. |
+| ✅ **Interactive cards** | Plan approval with rendered Markdown, multiple-choice questions, permission cards with diff preview and keys `1`/`2`/`3`. |
+| 📝 **Rich chat** | Tables, clickable links, syntax highlighting, pinned task list, subagent progress, message queue, edit and retry that really rewind the CLI, image attachments (`Ctrl+V`). |
+| 🗂️ **Changes and files** | Right panel (`Ctrl+Shift+D`) with every changed file, diff and discard, plus a project file tree. Branch and change count below the composer. |
+| 🔔 **Windows integration** | Tray status, Windows notifications when Claude is done or asks, command palette (`Ctrl+Shift+P`), theme that follows Windows. |
 | 🌍 **German and English** | The whole UI switches language in Settings. |
 | 🪟 **macOS-style title bar** | Custom window bar with red/yellow/green traffic lights instead of the Windows default. Drag to move, double-click to maximize. |
 | 💬 **Two backends** | **CLI mode** uses your Claude subscription through the `claude` CLI. **API mode** talks to the Anthropic API directly and ships its own tools. |
@@ -40,7 +45,7 @@ The interface follows the warm, calm look of Claude, yet runs completely nativel
 | 🤖 **AI commit messages** | One click and Claude writes the commit message from your diff. |
 | 🚀 **Create a GitHub repo** | `/create_repo` turns the project folder into a GitHub repo and pushes it (via `gh`). Private by default. |
 | 💾 **Everything is remembered** | Sessions, window size and position, maximized state, sidebar width, theme, font size, model and backend. |
-| 🌗 **Dark and light** | Two carefully tuned palettes, continuously adjustable font size. |
+| 🌗 **Dark, light or system** | Two carefully tuned palettes, continuously adjustable font size. |
 | 🔑 **Secure API key** | The key lives in the Windows Credential Manager, never in a plaintext file. |
 
 ## 🖥️ Usage
@@ -55,6 +60,13 @@ The interface follows the warm, calm look of Claude, yet runs completely nativel
 | `Ctrl` + `,` | Settings |
 | `Ctrl` + `Shift` + `G` | Git view |
 | `Ctrl` + `K` | Search sessions |
+| `Ctrl` + `Shift` + `P` | Command palette |
+| `Ctrl` + `Shift` + `I` / `E` / `M` | Model, effort, mode |
+| `Shift` + `Tab` | Cycle mode (Manual → Accept edits → Plan → Auto) |
+| `Ctrl` + `Shift` + `D` | Changes and files panel |
+| `Ctrl` + `V` | Attach an image from the clipboard |
+| `↑` / `↓` | Earlier prompts (empty composer) |
+| `1` / `2` / `3`, `Enter`, `Esc` | Answer a permission card |
 | `Ctrl` + `+` / `-` / `0` | Font size |
 | `Esc` | Stop Claude |
 | `Tab` | Complete a `/` command or `@` file |
@@ -69,7 +81,7 @@ Type `/` in the input box to open the command palette (with fuzzy search).
 | `/help` | All commands at a glance |
 | `/usage`, `/cost` | Token usage of the session and in total |
 | `/context` | Context window gauge |
-| `/model`, `/permissions`, `/plan` | Pick model and permission mode |
+| `/model`, `/effort`, `/permissions`, `/mode`, `/plan`, `/thinking` | Model, effort, mode and thinking budget |
 | `/status`, `/doctor` | Connection status and a health check of claude, git and gh |
 | `/init`, `/memory` | Create and edit `CLAUDE.md` |
 | `/review`, `/security-review` | Code review and security review of the working tree |
@@ -82,7 +94,7 @@ In CLI mode, all commands of your installed `claude` CLI are available as well.
 
 ## 📦 Download
 
-Grab the ready-made `katana-code-v0.1.0-windows-x64.exe` from [**Releases**](https://github.com/DavidLat1/katana-code/releases/latest). The file is unsigned, so Windows SmartScreen may show a warning ("More info" → "Run anyway").
+Grab the ready-made `katana-code-v0.2.0-windows-x64.exe` from [**Releases**](https://github.com/DavidLat1/katana-code/releases/latest). The file is unsigned, so Windows SmartScreen may show a warning ("More info" → "Run anyway").
 
 ## 🚀 Getting started
 
@@ -110,7 +122,7 @@ The first release build takes a few minutes; after that it is fast.
 cargo test
 ```
 
-The 36 tests cover the SSE parser, the CLI stream parser, tool permissions and path boundaries, Git operations (including push/pull against a local remote), and saving/loading sessions.
+The 55 tests cover the SSE parser, the CLI stream parser and control protocol (rate limits, usage, initialize, rewinding), tool permissions and path boundaries, Markdown, image scaling, Git operations (including push/pull against a local remote), and saving/loading sessions.
 
 ## 🏗️ Architecture
 
@@ -131,14 +143,21 @@ src/
 └── ui/
     ├── titlebar.rs    macOS-style title bar
     ├── sidebar.rs     Sessions grouped by project, search, context menu
-    ├── chat.rs        Markdown, code blocks, tool cards, permission dialog
-    ├── input.rs       Input, slash palette, model/backend picker
+    ├── chat.rs        Chat list, tool cards, plan/question/permission cards
+    ├── markdown.rs    Markdown parser, tables, links, syntax highlighting
+    ├── input.rs       Composer, slash palette, model and mode menus
+    ├── usage.rs       Plan limits: ring, bars, banner
+    ├── side_panel.rs  Changes and file tree
+    ├── attach.rs      Image attachments
+    ├── palette.rs     Command palette
+    ├── tray.rs        Tray icon and Windows notifications
+    ├── onboarding.rs  First-run setup card
     ├── git_panel.rs   Git view
     ├── settings_view.rs
     └── theme.rs       Palettes, fonts, widgets
 ```
 
-**Stack:** Rust (edition 2024), [egui/eframe](https://github.com/emilk/egui) for the UI, `wgpu` with DX12 as renderer, `tokio` and `reqwest` for streaming and processes, `egui_commonmark` for Markdown, `keyring` for the credential store.
+**Stack:** Rust (edition 2024), [egui/eframe](https://github.com/emilk/egui) for the UI, `wgpu` with DX12 as renderer, `tokio` and `reqwest` for streaming and processes, a small own Markdown parser, `image` for attachments, `keyring` for the credential store.
 
 **Design principles**
 
@@ -168,7 +187,9 @@ Found a vulnerability? Please report it as an [issue](https://github.com/DavidLa
 
 - [x] Pull requests in the Git view
 - [x] Slash commands with their own dialogs, @ file mentions, German/English UI
-- [ ] File tree and diff view directly in the chat
+- [x] File tree and diff view directly in the chat
+- [x] Plan limits, model and mode menus, interactive plan and permission cards
+- [ ] Parallel agents, review pane, other providers (see `docs/AUDIT-UND-ROADMAP.md`)
 - [ ] Configurable keyboard shortcuts
 - [ ] macOS and Linux support
 

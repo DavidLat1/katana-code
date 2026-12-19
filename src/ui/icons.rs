@@ -2,6 +2,7 @@
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal, Pencil, Paperclip, Retry }
 
 pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {

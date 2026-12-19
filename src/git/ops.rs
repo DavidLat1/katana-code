@@ -99,6 +99,7 @@ impl GitStatus {
     pub fn untracked(&self) -> impl Iterator<Item = &FileEntry> {
         self.files.iter().filter(|f| f.untracked)
     }
+    #[allow(dead_code)]
     pub fn is_clean(&self) -> bool {
         self.files.is_empty()
     }

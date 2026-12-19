@@ -19,7 +19,6 @@ pub struct PermissionView {
 
 #[derive(Clone, Debug)]
 pub enum ChatAction {
-    Permission { id: String, allow: bool },
     /// Eigene Nachricht (Block-Index) bearbeiten und ab dort neu senden.
     Edit(usize),
     /// Erweiterte Antwort (Begründung, geänderter Input, „nicht mehr fragen“) und ggf. neuer Modus danach.
@@ -55,6 +54,8 @@ pub struct ChatState {
     jump_to: Option<f32>,
     /// Zustand der offenen Rückfrage-Karte.
     card: CardState,
+    /// Turn-Statistik: (Blockanzahl am Turn-Ende, Dauer ms, Output-Tokens, Kosten USD).
+    pub turn_stats: Vec<(usize, u64, u64, f64)>,
 }
 
 /// Eingaben auf der Rückfrage-Karte (Feedback-Text, gewählte Optionen).
@@ -72,7 +73,7 @@ pub struct CardState {
 
 impl Default for ChatState {
     fn default() -> Self {
-        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None, jump_to: None, card: CardState::default() }
+        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None, jump_to: None, card: CardState::default(), turn_stats: vec![] }
     }
 }
 
@@ -524,6 +525,17 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
                     if idx + 1 == all.len() && icons::button(ui, Icon::Retry, 24.0, tr("Antwort neu erzeugen", "Retry")).clicked() {
                         actions.push(ChatAction::Retry);
                     }
+                    // dezente Statistik des Turns: Dauer · Tokens · Kosten
+                    if let Some(&(_, ms, toks, cost)) = st.turn_stats.iter().find(|s| s.0 == idx + 1) {
+                        let mut parts = vec![];
+                        if ms > 0 { parts.push(if ms >= 60_000 { format!("{} min {} s", ms / 60_000, (ms % 60_000) / 1000) } else { format!("{:.0} s", (ms as f64 / 1000.0).max(1.0)) }); }
+                        if toks > 0 { parts.push(format!("{} {}", super::i18n::tokens(toks), tr("Tokens", "tokens"))); }
+                        if cost > 0.0 { parts.push(format!("${cost:.3}")); }
+                        if !parts.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(parts.join(" · ")).size(11.0).color(p.dim));
+                        }
+                    }
                 });
             }
             if live_last {
@@ -767,3 +779,4 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 009 - Markdown-Parser nach markdown.rs ausgelagert
 // change 008 - Subagent-Fortschritt unter Task-Karten, Bash-Ausgabe immer sichtbar, TodoWrite als Checkliste
 // change 010 - Bearbeiten-Stift und Kopieren an eigenen Nachrichten, Retry-Icon
+// change 011 - Dauer, Tokens und Kosten des Turns unter der Antwort
