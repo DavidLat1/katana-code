@@ -130,6 +130,7 @@ struct App {
     cmd_tx: Sender<CmdMsg>,
     cmd_rx: Receiver<CmdMsg>,
     last_usage_query: std::time::Instant,
+    last_running_save: std::time::Instant,
 }
 
 impl App {
@@ -151,6 +152,7 @@ impl App {
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
             last_usage_query: std::time::Instant::now(),
+            last_running_save: std::time::Instant::now(),
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
@@ -188,6 +190,7 @@ impl App {
         if self.index_dirty {
             let mut v = self.store.list_index();
             crate::store::sessions::merge_cli(&mut v, self.cli_cache.clone());
+            v.retain(|e| !self.settings.hidden_sessions.contains(&e.id));
             self.index = v; self.index_dirty = false;
         }
     }
@@ -269,11 +272,13 @@ impl App {
     }
 
     fn open_saved(&mut self, id: &str) {
-        if let Some(i) = self.live.iter().position(|l| l.rec.id == id) { self.active = Some(i); return; }
+        if let Some(i) = self.live_index(id) { self.active = Some(i); return; }
         let rec = self.store.load(id).or_else(|_| crate::store::sessions::import_cli(id));
         match rec {
             Ok(mut rec) => {
-                if rec.cli_session_id.is_none() { rec.cli_session_id = Some(id.to_string()); }
+                if rec.cli_session_id.is_none() { rec.cli_session_id = Some(id.trim_start_matches("cli:").to_string()); }
+                // CLI-Session lokal weiterführen: eigene ID, damit Speichern/Umbenennen funktioniert (die CLI-Datei bleibt unverändert)
+                if rec.id.starts_with("cli:") { rec.id = uuid::Uuid::new_v4().to_string(); }
                 // alte Chat-Sessions liefen im Plan-Modus: auf Manuell + gesperrte Schreib-Tools umstellen
                 if rec.cfg.chat_only && rec.cfg.disallowed_tools.is_empty() {
                     rec.cfg.permission_mode = PermissionMode::Default;
@@ -287,6 +292,52 @@ impl App {
                 self.toasts.error(&ctx, format!("{}: {e}", crate::ui::i18n::t("Session konnte nicht geladen werden", "Could not load session")));
             }
         }
+    }
+
+    /// Index einer offenen Session (lokale ID oder `cli:<id>` ihrer CLI-Session).
+    fn live_index(&self, id: &str) -> Option<usize> {
+        let cli = id.strip_prefix("cli:");
+        self.live.iter().position(|l| l.rec.id == id || cli.is_some() && l.rec.cli_session_id.as_deref() == cli)
+    }
+
+    /// Session umbenennen; eine reine CLI-Session wird dabei als lokale Kopie übernommen.
+    fn rename_session(&mut self, id: &str, title: &str) {
+        use crate::ui::i18n::t;
+        let ctx = self.ctx.clone();
+        if let Some(i) = self.live_index(id) {
+            let l = &mut self.live[i];
+            l.rec.title = title.trim().to_string(); l.dirty = true;
+            if !l.rec.blocks.is_empty() { let _ = self.store.save(&l.rec); }
+        } else if id.starts_with("cli:") {
+            match crate::store::sessions::import_cli(id) {
+                Ok(mut rec) => {
+                    rec.id = uuid::Uuid::new_v4().to_string();
+                    rec.title = title.trim().to_string();
+                    if let Err(e) = self.store.save(&rec) { self.toasts.error(&ctx, format!("{}: {e}", t("Umbenennen fehlgeschlagen", "Rename failed"))); }
+                }
+                Err(e) => self.toasts.error(&ctx, format!("{}: {e}", t("Umbenennen fehlgeschlagen", "Rename failed"))),
+            }
+        } else if let Err(e) = self.store.rename(id, title) {
+            self.toasts.error(&ctx, format!("{}: {e}", t("Umbenennen fehlgeschlagen", "Rename failed")));
+        }
+        self.index_dirty = true;
+    }
+
+    /// Session löschen. CLI-Sessions werden nur ausgeblendet (die Datei der CLI bleibt).
+    fn delete_session(&mut self, id: &str) {
+        let cli_id = self.index.iter().find(|e| e.id == id).and_then(|e| e.cli_id.clone()).filter(|c| !c.is_empty())
+            .or_else(|| self.live_index(id).and_then(|i| self.live[i].rec.cli_session_id.clone()))
+            .or_else(|| id.strip_prefix("cli:").map(String::from));
+        if !id.starts_with("cli:") {
+            if let Err(e) = self.store.delete(id) { let ctx = self.ctx.clone(); self.toasts.error(&ctx, e.to_string()); }
+        }
+        if let Some(c) = cli_id {
+            let key = format!("cli:{c}");
+            if !self.settings.hidden_sessions.contains(&key) { self.settings.hidden_sessions.push(key); self.settings_dirty = true; }
+        }
+        self.index_dirty = true;
+        if let Some(i) = self.live_index(id) { self.restart(i); self.live.remove(i); self.active = None; }
+        if self.active.is_none() { self.switch_context(); }
     }
 
     fn start_backend(&mut self, idx: usize) -> Result<(), String> {
@@ -591,8 +642,11 @@ impl App {
         if self.last_save.elapsed().as_secs() < 2 { return; }
         self.last_save = std::time::Instant::now();
         if self.settings_dirty { if self.settings.save().is_ok() { self.settings_dirty = false; } }
+        // während einer Antwort höchstens alle 10 s speichern (Schutz bei Absturz in langen Turns)
+        let running_due = self.last_running_save.elapsed().as_secs() >= 10;
+        if running_due { self.last_running_save = std::time::Instant::now(); }
         for l in &mut self.live {
-            if l.dirty && !l.rec.blocks.is_empty() && !l.running {
+            if l.dirty && !l.rec.blocks.is_empty() && (!l.running || running_due) {
                 l.rec.updated_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 if self.store.save(&l.rec).is_ok() { l.dirty = false; self.index_dirty = true; }
             }
@@ -731,7 +785,7 @@ impl eframe::App for App {
 
         // Session items: cached index + live (unsaved) sessions
         let mut items: Vec<sidebar::SessionItem> = self.index.iter()
-            .filter(|e| !self.live.iter().any(|l| l.rec.id == e.id))
+            .filter(|e| self.live_index(&e.id).is_none())
             .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only })
             .collect();
         for l in &self.live {
@@ -780,12 +834,8 @@ impl eframe::App for App {
             match a {
                 sidebar::SidebarAction::NewSession => self.new_session(),
                 sidebar::SidebarAction::Select(id) => self.select_session(&id),
-                sidebar::SidebarAction::Rename(id, tt) => { let _ = self.store.rename(&id, &tt); if let Some(l) = self.live.iter_mut().find(|l| l.rec.id == id) { l.rec.title = tt; } self.index_dirty = true; }
-                sidebar::SidebarAction::Delete(id) => {
-                    let _ = self.store.delete(&id); self.index_dirty = true;
-                    if let Some(i) = self.live.iter().position(|l| l.rec.id == id) { self.restart(i); self.live.remove(i); self.active = None; }
-                    if self.active.is_none() { self.switch_context(); }
-                }
+                sidebar::SidebarAction::Rename(id, tt) => self.rename_session(&id, &tt),
+                sidebar::SidebarAction::Delete(id) => self.delete_session(&id),
                 sidebar::SidebarAction::SwitchView(v) => { self.side.view = v; if v == sidebar::View::Git { self.refresh_git(); } }
                 sidebar::SidebarAction::SetCodeMode(m) => { self.settings.code_mode = m; self.settings_dirty = true; self.switch_context(); }
                 sidebar::SidebarAction::PickProject => pick = true,
@@ -848,8 +898,17 @@ impl eframe::App for App {
                 // a suggestion ending in a space is a sentence starter: put it in the composer
                 chat::ChatAction::Suggest(tx) => if tx.ends_with(' ') { self.input.text = tx; self.input.focus_next = true; } else { self.send(tx); },
                 chat::ChatAction::Retry => {
-                    let last = self.live[idx].rec.blocks.iter().rev().find_map(|b| if let Block::User(u) = b { Some(u.clone()) } else { None });
-                    if let Some(u) = last { if !self.live[idx].running { self.send(u); } }
+                    // Retry ersetzt die letzte Antwort: alles ab der letzten eigenen Nachricht entfernen und neu senden
+                    let l = &mut self.live[idx];
+                    if !l.running {
+                        if let Some(pos) = l.rec.blocks.iter().rposition(|b| matches!(b, Block::User(_))) {
+                            if let Block::User(u) = l.rec.blocks[pos].clone() {
+                                l.rec.blocks.truncate(pos); l.dirty = true;
+                                self.chat.reset();
+                                self.send_raw(idx, u.clone(), u);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -959,3 +1018,4 @@ impl eframe::App for App {
 // change 012 - win_fix installieren - Fenstermodus wieder scharf
 // change 014 - Control-Protokoll: Modell und Modus ohne Neustart, Limits, Kontext, Subagents, Chat-Modus mit gesperrten Schreib-Tools statt Plan, Fehler beim Laden als Toast
 // change 015 - Berechtigungsanfragen als Warteschlange, Stop und Esc verwerfen offene Karten
+// change 016 - CLI-Sessions: lokale Kopie beim Fortsetzen und Umbenennen, Loeschen blendet aus, Speichern alle 10 s waehrend einer Antwort, Retry ersetzt die letzte Antwort, Fehler als Toast

@@ -365,11 +365,7 @@ fn working_indicator(ui: &mut egui::Ui, since: Option<f64>) {
 
 fn empty_state(ui: &mut egui::Ui, st: &ChatState, actions: &mut Vec<ChatAction>) {
     let p = pal_ui(ui);
-    let hour = {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        // local offset is unknown without extra deps; Central Europe is the main audience
-        ((secs / 3600 + 1) % 24) as u32
-    };
+    let hour = super::i18n::local_hour();
     let greet = match hour { 5..=10 => tr("Guten Morgen", "Good morning"), 11..=17 => tr("Hallo", "Hello"), _ => tr("Guten Abend", "Good evening") };
     let sugg: [(&str, &str); 4] = if st.chat_only {
         [
@@ -676,3 +672,4 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 002 - Begruessung mit Vorschlaegen, Nutzer-Blase rechts, Kopieren und Erneut-senden unter Antworten, Claude-Animation mit Sekunden, Deutsch und Englisch
 // change 003 - Chat-Spalte auf ganze Pixel - Fix fuer unscharfen Text im Fenstermodus
 // change 004 - Button zum neuesten Beitrag springen wenn hochgescrollt
+// change 005 - Begruessung mit echter lokaler Uhrzeit
