@@ -47,9 +47,23 @@ jobs:
         run: |
           $asset = "katana-code-$env:TAG-windows-x64.exe"
           Copy-Item target/release/katana-code.exe $asset
+
+          # Release notes: the CHANGELOG.md section for this version, or GitHub's generated notes if there is none.
+          $version = $env:TAG.TrimStart('v')
+          $text = Get-Content CHANGELOG.md -Raw
+          $pattern = "(?ms)^## \[$([regex]::Escape($version))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $hasNotes = $text -match $pattern
+          if ($hasNotes) {
+            $matches[1].Trim() | Set-Content -Encoding utf8 release-notes.md
+            $notesArgs = @('--notes-file', 'release-notes.md')
+          } else {
+            $notesArgs = @('--generate-notes')
+          }
+
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG $asset --clobber
+            if ($hasNotes) { gh release edit $env:TAG @notesArgs }
           } else {
-            gh release create $env:TAG $asset --title "Katana Code $env:TAG" --generate-notes --target $env:GITHUB_SHA
+            gh release create $env:TAG $asset --title "Katana Code $env:TAG" @notesArgs --target $env:GITHUB_SHA
           }

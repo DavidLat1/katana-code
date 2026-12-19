@@ -40,7 +40,16 @@ git push origin v0.2.0
 
 The result is under [Releases](https://github.com/DavidLat1/katana-code/releases) as `katana-code-v0.2.0-windows-x64.exe`.
 
+## Release notes (CHANGELOG.md)
+
+The release notes come from `CHANGELOG.md` in the repository root.
+
+- Before tagging, add a section `## [X.Y.Z] - YYYY-MM-DD` with the changes for that version and commit it.
+- The workflow copies that section into the GitHub release notes.
+- If there is no section for the tag, the workflow falls back to GitHub's generated notes.
+- Re-running the workflow for an existing release updates its notes from the changelog too.
+
 ## Notes
 
-- The version in `Cargo.toml` and the tag should match (currently `0.2.0`).
+- The version in `Cargo.toml`, the changelog heading and the tag should match (currently `0.2.0`).
 - The exe is not signed, so Windows SmartScreen may show a warning.
