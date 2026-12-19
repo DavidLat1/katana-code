@@ -387,7 +387,8 @@ fn write_images(images: &[(String, String)]) -> Vec<PathBuf> {
     let dir = std::env::temp_dir().join("katana-cli-images");
     let _ = std::fs::create_dir_all(&dir);
     images.iter().filter_map(|(mime, data)| {
-        let ext = mime.rsplit('/').next().unwrap_or("png");
+        let ext: String = mime.rsplit('/').next().unwrap_or("png").chars().filter(|c| c.is_ascii_alphanumeric()).take(5).collect();
+        let ext = if ext.is_empty() { "png".to_string() } else { ext };
         let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
         let p = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
         std::fs::write(&p, bytes).ok().map(|_| p)
@@ -584,3 +585,4 @@ mod tests {
 
 // change 001 - Neu: Codex CLI und Gemini CLI als Backend - Start ueber die offizielle CLI, JSONL auf Chat-Ereignisse, Modi auf Sandbox bzw. Freigabe, Fortsetzen per Session-ID
 // change 002 - Gemini CLI durch Antigravity ersetzt: agy -p stream-json, Modi, Fortsetzen per Konversations-ID, Modellliste und Kontingent
+// change 003 - Dateiendung der Bild-Temp-Dateien bereinigt

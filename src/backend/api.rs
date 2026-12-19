@@ -579,6 +579,9 @@ pub fn history_from_blocks(blocks: &[Block]) -> Vec<Value> {
 
 async fn stream_openai(ctx: &Ctx, w: &openai::Wire, history: &[Value]) -> Result<StreamAcc, String> {
     use std::sync::atomic::Ordering;
+    if w.key.is_some() && !crate::providers::key_allowed(&w.base) {
+        return Err(crate::ui::i18n::t(crate::providers::INSECURE_URL.0, crate::providers::INSECURE_URL.1).into());
+    }
     let model = ctx.model();
     let (system, defs) = { let c = ctx.cfg.lock().unwrap(); (build_system(&c), tools::definitions(&c.permission_mode)) };
     let mut attempt = 0u32;
@@ -808,3 +811,4 @@ mod tests {
 // change 001 - API-Agent-Loop mit SSE-Streaming, Tool-Schleife, Prompt-Caching, Kosten, Retry, Interrupt und Permission-Flow
 // change 002 - Modell und Modus zur Laufzeit wechselbar ohne Verlust des Verlaufs, Rate-Limit-Header, Kontext-Event, Retry-Hinweis, Bilder, Ablehnen mit Begruendung, Fuer-Session-erlauben
 // change 003 - OpenAI-kompatible Anbieter im selben Agent-Loop, Start mit bestehendem Verlauf, Kosten vom Anbieter, Modelle ohne Werkzeuge als Chat
+// change 004 - Key wird nicht unverschluesselt an fremde Server gesendet
