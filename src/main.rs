@@ -65,12 +65,14 @@ struct Live {
     note: Option<String>,
     /// Tool-Aufrufe von Subagents je Task-Aufruf.
     subs: std::collections::HashMap<String, Vec<(String, serde_json::Value)>>,
+    /// Nachrichten, die nach dem aktuellen Turn gesendet werden.
+    queue: Vec<String>,
 }
 
 impl Live {
     fn new(rec: SessionRecord) -> Live {
         let (tx, rx) = channel();
-        Live { rec, rx: Some(rx), tx, handle: None, running: false, perms: Default::default(), slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default() }
+        Live { rec, rx: Some(rx), tx, handle: None, running: false, perms: Default::default(), slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default(), queue: vec![] }
     }
     fn send_cmd(&self, c: BackendCmd) -> bool { self.handle.as_ref().is_some_and(|h| h.cmd_tx.send(c).is_ok()) }
 }
@@ -358,6 +360,11 @@ impl App {
 
     fn send(&mut self, text: String) {
         let Some(idx) = self.active else { return };
+        // Claude arbeitet noch: einreihen (lokale Befehle wie /usage laufen sofort)
+        if self.live[idx].running && !(text.starts_with('/') && commands::find(text.split_whitespace().next().unwrap_or("")).is_some_and(|c| commands::prompt_for(c.name).is_none())) {
+            self.live[idx].queue.push(text);
+            return;
+        }
         if text.starts_with('/') {
             let (name, args) = match text.split_once(char::is_whitespace) {
                 Some((n, a)) => (n.to_lowercase(), a.trim().to_string()),
@@ -635,6 +642,15 @@ impl App {
             }
         }
         if notify { self.notify = true; }
+        // Warteschlange: nächste Nachricht senden, sobald der Turn fertig ist
+        let ready: Vec<usize> = self.live.iter().enumerate().filter(|(_, l)| !l.running && !l.queue.is_empty() && l.perms.is_empty()).map(|(i, _)| i).collect();
+        for i in ready {
+            let t = self.live[i].queue.remove(0);
+            let prev = self.active;
+            self.active = Some(i);
+            self.send(t);
+            self.active = prev;
+        }
         if let Some(m) = new_models { if m != self.settings.models_cache { self.settings.models_cache = m; self.settings_dirty = true; } }
         for i in restart { self.restart(i); }
         for r in limits { self.update_limit(r); }
@@ -910,7 +926,7 @@ impl eframe::App for App {
                 sidebar::View::Chat => {
                     let l = &self.live[idx];
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
-                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: 0 };
+                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks) };
                         // same column as the chat (centered, max 780) instead of the full width
                         let avail = ui.available_width();
                         let w = (avail - 40.0).clamp(200.0, 780.0).round();
@@ -924,7 +940,7 @@ impl eframe::App for App {
                         self.chat.set_session(&l.rec.id);
                         self.chat.font_size = self.settings.font_size;
                         self.chat.chat_only = l.rec.cfg.chat_only;
-                        chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perms.front());
+                        chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perms.front(), &l.subs);
                     });
                 }
                 sidebar::View::Git => egui::ScrollArea::vertical().show(ui, |ui| { git_actions = git_panel::show(ui, &mut self.git); }).inner,
@@ -973,6 +989,7 @@ impl eframe::App for App {
                     self.set_perm(idx, m)
                 }
                 input::InputAction::AttachFile => self.attach_file(idx),
+                input::InputAction::RemoveQueued(i) => { let q = &mut self.live[idx].queue; if i < q.len() { q.remove(i); } }
                 input::InputAction::AddDir => {
                     if let Some(d) = rfd::FileDialog::new().set_title(t("Ordner hinzufügen", "Add folder")).pick_folder() {
                         let l = &mut self.live[idx];
@@ -1089,3 +1106,4 @@ impl eframe::App for App {
 // change 017 - Nutzungslimits: Sidebar-Ring, Composer-Banner, /usage mit Abo-Limits, Abfrage alle 5 Min und nach jeder Antwort
 // change 018 - Modell- und Modus-Popup im Composer, Strg+Shift+I E M, Shift+Tab rotiert den Modus, /effort, /mode, Plus-Menue mit Anhang und Ordner
 // change 019 - Rueckfrage-Karten: Plan bestaetigen setzt den Modus, AskUserQuestion, drei Optionen mit Tastatur, Esc lehnt ab statt zu stoppen
+// change 020 - Nachrichten-Warteschlange waehrend einer Antwort, angeheftete Todo-Liste, Subagent-Fortschritt

@@ -280,7 +280,10 @@ fn truncate_lines(s: &str, max_lines: usize, max_bytes: usize) -> (&str, bool) {
 const GAP: f32 = 18.0;
 const COL_MAX: f32 = 780.0;
 
-pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: bool, perm: Option<&PermissionView>) -> Vec<ChatAction> {
+/// Tool-Aufrufe von Subagents je Task-Aufruf (id -> [(Tool, Input)]).
+pub type Subs = HashMap<String, Vec<(String, serde_json::Value)>>;
+
+pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: bool, perm: Option<&PermissionView>, subs: &Subs) -> Vec<ChatAction> {
     st.streaming_since = if streaming { st.streaming_since.or(Some(ui.input(|i| i.time))) } else { None };
     let mut actions = Vec::new();
     let avail = ui.available_width();
@@ -318,7 +321,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
                     let rect = egui::Rect::from_min_size(min, Vec2::new(col_w, 10.0));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                     child.set_width(col_w);
-                    render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..], &mut actions);
+                    render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..], subs, &mut actions);
                     let nh = child.min_rect().height().max(8.0);
                     if (nh - h).abs() > 0.5 { st.heights[i] = nh; dirty = true; }
                 }
@@ -649,7 +652,7 @@ fn code_frame(ui: &mut egui::Ui, p: &Palette, f: impl FnOnce(&mut egui::Ui)) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, key: (bool, i32), live_last: bool, all: &[Block], actions: &mut Vec<ChatAction>) {
+fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, key: (bool, i32), live_last: bool, all: &[Block], subs: &Subs, actions: &mut Vec<ChatAction>) {
     let p = pal_ui(ui);
     match b {
         Block::User(text) => {
@@ -701,7 +704,7 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
                 });
             }
         }
-        Block::Tool { name, input, output, is_error, .. } => tool_card(ui, st, idx, name, input, output.as_deref(), *is_error, live_last),
+        Block::Tool { id, name, input, output, is_error } => tool_card(ui, st, idx, name, input, output.as_deref(), *is_error, live_last, subs.get(id)),
         Block::Error(e) if is_limit_error(e) => {
             // Limit statt roter Fehlerbox: ruhiger Hinweis mit Erklärung
             egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.yellow)).corner_radius(10).inner_margin(12).show(ui, |ui| {
@@ -807,7 +810,7 @@ fn tool_icon(name: &str) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tool_card(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, name: &str, input: &serde_json::Value, output: Option<&str>, is_error: bool, live: bool) {
+fn tool_card(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, name: &str, input: &serde_json::Value, output: Option<&str>, is_error: bool, live: bool, sub: Option<&Vec<(String, serde_json::Value)>>) {
     let p = pal_ui(ui);
     let open = *st.open.entry(idx).or_insert(false);
     let summary = tool_summary(name, input);
@@ -827,6 +830,25 @@ fn tool_card(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, name: &str, inpu
                 ui.label(RichText::new(txt).small().color(col));
             });
         });
+        // Subagent-Fortschritt: die letzten Tool-Aufrufe eingerückt, auch zugeklappt
+        if let Some(sv) = sub.filter(|v| !v.is_empty()) {
+            let n = if open { 40 } else { 5 };
+            let skip = sv.len().saturating_sub(n);
+            if skip > 0 { ui.label(RichText::new(format!("   … {} {}", skip, tr("weitere", "more"))).size(11.5).color(p.dim)); }
+            for (tn, ti) in sv.iter().skip(skip) {
+                let s = tool_summary(tn, ti);
+                let s: String = s.lines().next().unwrap_or("").chars().take(80).collect();
+                ui.label(RichText::new(format!("   ↳ {tn}  {s}")).monospace().size(st.font_size * 0.8).color(p.dim));
+            }
+        }
+        // Bash: die letzten Zeilen der Ausgabe immer sichtbar
+        if !open && name == "Bash" {
+            if let Some(out) = output.filter(|o| !o.trim().is_empty()) {
+                let lines: Vec<&str> = out.lines().collect();
+                let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+                ui.add(egui::Label::new(RichText::new(tail).monospace().size(st.font_size * 0.8).color(if is_error { p.red } else { p.dim })).wrap());
+            }
+        }
         if open {
             ui.add_space(6.0);
             tool_body(ui, p, name, input, output, is_error, st.font_size);
@@ -855,6 +877,7 @@ fn tool_body(ui: &mut egui::Ui, p: &Palette, name: &str, input: &serde_json::Val
             }
         }
         "Write" => diff_view(ui, p, "", g("content").unwrap_or(""), fs),
+        "TodoWrite" => { todo_list(ui, p, input, fs); return; }
         "Bash" => {
             code_frame(ui, p, |ui| { ui.add(egui::Label::new(RichText::new(format!("$ {}", g("command").unwrap_or(""))).monospace().color(p.accent)).wrap()); });
         }
@@ -872,6 +895,33 @@ fn tool_body(ui: &mut egui::Ui, p: &Palette, name: &str, input: &serde_json::Val
                 if cut { ui.label(RichText::new(tr("… Ausgabe gekürzt", "… output truncated")).small().color(p.dim)); }
             });
         }
+    }
+}
+
+/// Letzte Todo-Liste der Session, solange noch nicht alles erledigt ist.
+pub fn open_todos(blocks: &[Block]) -> Option<&serde_json::Value> {
+    let input = blocks.iter().rev().take(400).find_map(|b| match b { Block::Tool { name, input, .. } if name == "TodoWrite" => Some(input), _ => None })?;
+    let arr = input.get("todos")?.as_array()?;
+    let open = arr.iter().any(|t| t.get("status").and_then(|s| s.as_str()) != Some("completed"));
+    if open && !arr.is_empty() { Some(input) } else { None }
+}
+
+/// Todo-Liste als Checkliste (☐ offen, ◐ in Arbeit, ☑ erledigt).
+pub fn todo_list(ui: &mut egui::Ui, p: &Palette, input: &serde_json::Value, fs: f32) {
+    let Some(arr) = input.get("todos").and_then(|v| v.as_array()) else { return };
+    for td in arr {
+        let status = td.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+        let content = td.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let active = td.get("activeForm").and_then(|v| v.as_str()).unwrap_or(content);
+        let (mark, col, text) = match status {
+            "completed" => ("☑", p.green, content),
+            "in_progress" => ("◐", p.accent, active),
+            _ => ("☐", p.dim, content),
+        };
+        let mut rt = RichText::new(format!("{mark}  {text}")).size(fs * 0.92);
+        rt = if status == "completed" { rt.color(p.dim).strikethrough() } else if status == "in_progress" { rt.color(p.text).strong() } else { rt.color(p.text) };
+        let _ = col;
+        ui.label(rt);
     }
 }
 
@@ -905,3 +955,4 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 005 - Begruessung mit echter lokaler Uhrzeit
 // change 006 - Limit-Fehler als ruhiger Hinweis statt roter Fehlerbox
 // change 007 - Plan-Bestaetigung mit gerendertem Markdown und drei Antworten, AskUserQuestion mit Options-Buttons und Freitext, Berechtigungskarte mit drei Optionen, Diff-Vorschau und Tastatur
+// change 008 - Subagent-Fortschritt unter Task-Karten, Bash-Ausgabe immer sichtbar, TodoWrite als Checkliste

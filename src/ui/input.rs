@@ -28,6 +28,21 @@ pub struct InputState {
     /// Menüs programmatisch öffnen (Tastenkürzel, /model, /permissions).
     pub open_model: bool,
     pub open_mode: bool,
+    /// Frühere Eingaben (↑/↓ bei leerem Composer).
+    history: Vec<String>,
+    hist_pos: Option<usize>,
+    /// Angeheftete Todo-Liste zugeklappt.
+    todo_collapsed: bool,
+}
+
+impl InputState {
+    /// Eingabe für den Verlauf merken (ohne direkte Wiederholung).
+    pub fn remember(&mut self, s: &str) {
+        let s = s.trim();
+        if s.is_empty() || self.history.last().map(|x| x.as_str()) == Some(s) { return; }
+        self.history.push(s.to_string());
+        if self.history.len() > 200 { self.history.remove(0); }
+    }
 }
 
 pub enum InputAction {
@@ -42,6 +57,8 @@ pub enum InputAction {
     AttachFile,
     /// Ordner zur Session hinzufügen (--add-dir).
     AddDir,
+    /// Wartende Nachricht entfernen.
+    RemoveQueued(usize),
 }
 
 /// Farbe des Modus-Chips (wie in Claude Code: neutral, grün, blau, violett, rot).
@@ -180,8 +197,10 @@ pub struct InputInfo<'a> {
     pub effort: Option<&'a str>,
     /// Hinweis während der Arbeit (z. B. Retry).
     pub note: Option<&'a str>,
-    /// Anzahl wartender Nachrichten.
-    pub queued: usize,
+    /// Wartende Nachrichten (gehen nach dem aktuellen Turn raus).
+    pub queued: &'a [String],
+    /// Letzte Todo-Liste (TodoWrite-Input), solange noch etwas offen ist.
+    pub todos: Option<&'a serde_json::Value>,
 }
 
 /// Kontextfenster eines Modells (Tokens).
@@ -374,6 +393,17 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
                 if i.consume_key(Modifiers::NONE, Key::Escape) { st.dismissed = Some(st.text.clone()); }
             } else if i.consume_key(Modifiers::NONE, Key::Enter) {
                 send = true;
+            } else if !st.history.is_empty() && (st.text.is_empty() || st.hist_pos.is_some_and(|p| st.history.get(p) == Some(&st.text))) && i.key_pressed(Key::ArrowUp) {
+                i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                let p = st.hist_pos.map(|p| p.saturating_sub(1)).unwrap_or(st.history.len() - 1);
+                st.hist_pos = Some(p);
+                st.text = st.history[p].clone();
+                st.focus_next = true;
+            } else if st.hist_pos.is_some_and(|p| st.history.get(p) == Some(&st.text)) && i.key_pressed(Key::ArrowDown) {
+                i.consume_key(Modifiers::NONE, Key::ArrowDown);
+                let p = st.hist_pos.unwrap() + 1;
+                if p < st.history.len() { st.hist_pos = Some(p); st.text = st.history[p].clone(); } else { st.hist_pos = None; st.text.clear(); }
+                st.focus_next = true;
             } else {
                 i.consume_key(Modifiers::NONE, Key::Tab);
             }
@@ -421,6 +451,30 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         st.focus_next = true;
     }
 
+    // ---- Angeheftete Todo-Liste (wie in Claude Code) ----
+    if let Some(td) = info.todos {
+        let arr = td.get("todos").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+        let done = td.get("todos").and_then(|v| v.as_array()).map(|a| a.iter().filter(|x| x.get("status").and_then(|s| s.as_str()) == Some("completed")).count()).unwrap_or(0);
+        egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let head = format!("{}  {} {done}/{arr}", if st.todo_collapsed { "▸" } else { "▾" }, t("Aufgaben", "Tasks"));
+            if ui.add(egui::Label::new(RichText::new(head).size(12.5).strong().color(p.dim)).sense(Sense::click())).clicked() { st.todo_collapsed = !st.todo_collapsed; }
+            if !st.todo_collapsed {
+                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| { super::chat::todo_list(ui, p, td, 13.0); });
+            }
+        });
+        ui.add_space(6.0);
+    }
+    // ---- Wartende Nachrichten ----
+    for (i, q) in info.queued.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let short: String = q.lines().next().unwrap_or("").chars().take(70).collect();
+            ui.label(RichText::new(format!("⏳ {}: {short}", t("wartet", "queued"))).size(12.0).color(p.dim));
+            if ui.small_button("✕").on_hover_text(t("Entfernen", "Remove")).clicked() { actions.push(InputAction::RemoveQueued(i)); }
+        });
+    }
+    if !info.queued.is_empty() { ui.add_space(4.0); }
+
     // ---- Limit-Hinweis (ab 80 %) bzw. roter Banner bei erreichtem Limit ----
     let blocked = super::usage::composer_banner(ui, info.limits);
     if let Some(n) = info.note {
@@ -432,7 +486,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
     let stroke = if focused { Stroke::new(1.0, p.accent.gamma_multiply(0.55)) } else { Stroke::new(1.0, p.border) };
     egui::Frame::new().fill(p.input_bg).stroke(stroke).corner_radius(18).inner_margin(egui::Margin { left: 16, right: 10, top: 12, bottom: 8 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let hint = if info.chat_only { t("Schreib Claude eine Nachricht …", "Message Claude …") } else { t("Was soll Claude bauen? / für Befehle, @ für Dateien", "What should Claude build? / for commands, @ for files") };
+        let hint = if info.running { t("Weiterschreiben – die Nachricht wird nach dieser Antwort gesendet …", "Keep typing – sent after this answer …") }
+            else if info.chat_only { t("Schreib Claude eine Nachricht …", "Message Claude …") } else { t("Was soll Claude bauen? / für Befehle, @ für Dateien", "What should Claude build? / for commands, @ for files") };
         let out = egui::ScrollArea::vertical().max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
             egui::TextEdit::multiline(&mut st.text)
                 .id(edit_id)
@@ -526,11 +581,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
 
     // Slash-Befehle (z. B. /usage) gehen auch bei erreichtem Limit
     if send && blocked && !st.text.trim_start().starts_with('/') { send = false; }
-    if send && !info.running {
+    // Während Claude arbeitet, wird die Nachricht eingereiht (geht nach dem Turn raus)
+    if send {
         let tx = st.text.trim().to_string();
         st.text.clear();
         st.dismissed = None;
-        if !tx.is_empty() { actions.push(InputAction::Send(tx)); }
+        st.hist_pos = None;
+        if !tx.is_empty() { st.remember(&tx); actions.push(InputAction::Send(tx)); }
     }
     actions
 }
@@ -569,3 +626,4 @@ mod walk_tests {
 }
 // change 003 - Limit-Banner ueber dem Composer, Senden bei erreichtem Limit gesperrt, Nutzungsring, Kontextfenster je Modell
 // change 004 - Modell-Popup mit Suche, weiteren Modellen, Denkaufwand und Verbindung - Modus-Popup farbig mit Ziffernwahl - Plus-Menue - Modus-Hinweis unter dem Composer
+// change 005 - Angeheftete Todo-Liste, Warteschlange fuer Nachrichten waehrend Claude arbeitet, Prompt-Verlauf mit Pfeiltasten
