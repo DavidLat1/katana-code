@@ -19,14 +19,35 @@ pub enum Align { Left, Center, Right }
 
 pub enum Node {
     Text(Para),
+    /// Überschrift (Ebene 1–6).
+    Heading(Para, usize),
+    /// Listenpunkt mit hängender Einrückung: Ebene, Marker, Markerfarbe, Schriftgröße, Text.
+    Item { level: usize, marker: String, color: Color32, size: f32, para: Para },
     Quote(Para),
     Code { lang: String, text: String, job: Arc<LayoutJob> },
     Table { align: Vec<Align>, rows: Vec<Vec<Para>> },
     Rule,
 }
 
+/// Zeilenabstand für Fließtext (etwas luftiger als egui-Standard, wie in der Claude-App).
+pub const LINE: f32 = 1.5;
+
 fn fmt(p: &Palette, size: f32) -> TextFormat {
-    TextFormat { font_id: FontId::new(size, FontFamily::Proportional), color: p.text, ..Default::default() }
+    TextFormat { font_id: FontId::new(size, FontFamily::Proportional), color: p.text, line_height: Some((size * LINE).round()), ..Default::default() }
+}
+
+/// Kursiv: echter Kursivschnitt passend zur aktuellen Schrift.
+fn italicize(f: &mut TextFormat) {
+    let fam = &f.font_id.family;
+    if *fam == theme::bold() { f.font_id.family = theme::bold_italic(); }
+    else if *fam == FontFamily::Proportional { f.font_id.family = theme::italic(); }
+    else { f.italics = true; }
+}
+
+/// Farbe für Inline-Code: Text etwas gedämpft, nicht grell.
+fn code_color(p: &Palette) -> Color32 {
+    let dark = p.bg.r() < 128;
+    if dark { Color32::from_rgb(0xE6, 0xB4, 0x9C) } else { Color32::from_rgb(0xA8, 0x45, 0x2C) }
 }
 
 fn new_job() -> LayoutJob {
@@ -55,10 +76,15 @@ pub fn push_inline(job: &mut LayoutJob, links: &mut Vec<(Range<usize>, String)>,
                 if let Some(e) = src[i + 1..].find('`') {
                     flush(job, start, i);
                     let mut f = base.clone();
-                    f.font_id = FontId::new(base.font_id.size * 0.92, FontFamily::Monospace);
+                    f.font_id = FontId::new((base.font_id.size * 0.9).round(), FontFamily::Monospace);
                     f.background = p.code_bg;
-                    f.color = p.accent;
+                    f.color = code_color(p);
+                    // schmale Innenabstände links und rechts, damit der Code nicht am Text klebt
+                    let mut pad = f.clone();
+                    pad.font_id = FontId::new(base.font_id.size * 0.3, FontFamily::Proportional);
+                    job.append(" ", 0.0, pad.clone());
                     job.append(&src[i + 1..i + 1 + e], 0.0, f);
+                    job.append(" ", 0.0, pad);
                     i += e + 2;
                     start = i;
                     continue;
@@ -80,8 +106,7 @@ pub fn push_inline(job: &mut LayoutJob, links: &mut Vec<(Range<usize>, String)>,
                 if let Some(e) = src[i + 3..].find(m).filter(|e| *e > 0) {
                     flush(job, start, i);
                     let mut f = base.clone();
-                    f.font_id = FontId::new(base.font_id.size, theme::bold());
-                    f.italics = true;
+                    f.font_id = FontId::new(base.font_id.size, theme::bold_italic());
                     push_inline(job, links, &src[i + 3..i + 3 + e], &f, p, size);
                     i += e + 6;
                     start = i;
@@ -111,7 +136,7 @@ pub fn push_inline(job: &mut LayoutJob, links: &mut Vec<(Range<usize>, String)>,
                         if e > 0 && !inner.contains('\n') && !inner.ends_with(' ') && (m == '*' || next_ok) {
                             flush(job, start, i);
                             let mut f = base.clone();
-                            f.italics = true;
+                            italicize(&mut f);
                             push_inline(job, links, inner, &f, p, size);
                             i += e + 2;
                             start = i;
@@ -234,8 +259,9 @@ pub fn parse_md(src: &str, p: &Palette, size: f32) -> Vec<Node> {
             let txt = t[lvl..].trim().trim_end_matches('#').trim_end();
             let sz = size * match lvl { 1 => 1.5, 2 => 1.3, 3 => 1.15, _ => 1.05 };
             let mut f = base.clone();
-            f.font_id = FontId::new(sz, if lvl <= 2 { theme::serif() } else { theme::bold() });
-            nodes.push(Node::Text(para(txt, &f, p, sz)));
+            f.font_id = FontId::new(sz, theme::bold());
+            f.line_height = Some((sz * 1.3).round());
+            nodes.push(Node::Heading(para(txt, &f, p, sz), lvl));
         } else if t.contains('|') && i + 1 < lines.len() && is_separator_row(lines[i + 1]) {
             // GFM-Tabelle: Kopf, Trennzeile, Zeilen
             flush_para(&mut para_lines, &mut nodes);
@@ -285,17 +311,11 @@ pub fn parse_md(src: &str, p: &Palette, size: f32) -> Vec<Node> {
                 }
                 let level = indent / 2;
                 if mark == "•" && level % 2 == 1 { mark = "◦".into(); }
-                let mut j = new_job();
-                let mut links = vec![];
-                let pad = "    ".repeat(level.min(6));
-                let mut f = base.clone();
-                f.color = p.accent;
-                if let Some(d) = done {
-                    f.color = if d { p.green } else { p.dim };
-                    j.append(&format!("{pad} {}  ", if d { "☑" } else { "☐" }), 0.0, f);
-                } else {
-                    j.append(&format!("{pad} {mark}  "), 0.0, f);
-                }
+                let (marker, color) = match done {
+                    Some(true) => ("☑".to_string(), p.green),
+                    Some(false) => ("☐".to_string(), p.dim),
+                    None => (mark.clone(), p.dim),
+                };
                 let mut tf = base.clone();
                 if done == Some(true) { tf.color = p.dim; tf.strikethrough = Stroke::new(1.0, p.dim); }
                 // Folgezeilen eines Listenpunkts (eingerückt, kein neuer Punkt) anhängen
@@ -310,8 +330,7 @@ pub fn parse_md(src: &str, p: &Palette, size: f32) -> Vec<Node> {
                     text.push_str(nt);
                     i += 1;
                 }
-                push_inline(&mut j, &mut links, &text, &tf, p, size);
-                nodes.push(Node::Text(Para { job: Arc::new(j), links }));
+                nodes.push(Node::Item { level: level.min(6), marker, color, size, para: para(&text, &tf, p, size) });
             } else {
                 para_lines.push(line);
             }
@@ -357,10 +376,37 @@ fn open_url(ctx: &egui::Context, url: &str) {
     }
 }
 
+/// Abstand vor einem Block, abhängig vom vorherigen (Listen eng, Überschriften mit Luft davor).
+fn gap(prev: Option<&Node>, cur: &Node, size: f32) -> f32 {
+    let Some(prev) = prev else { return 0.0 };
+    match (prev, cur) {
+        (_, Node::Heading(_, l)) => if *l <= 2 { size * 1.4 } else { size * 1.1 },
+        (Node::Heading(..), _) => size * 0.45,
+        (Node::Item { .. }, Node::Item { .. }) => size * 0.3,
+        _ => size * 0.8,
+    }
+}
+
 pub fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette, id_salt: usize) {
+    let size = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(15.0, |f| f.size);
     for (n, node) in nodes.iter().enumerate() {
+        let g = gap(if n == 0 { None } else { nodes.get(n - 1) }, node, size);
+        if g > 0.0 { ui.add_space(g); }
         match node {
-            Node::Text(pa) => para_ui(ui, pa),
+            Node::Text(pa) | Node::Heading(pa, _) => para_ui(ui, pa),
+            Node::Item { level, marker, color, size, para } => {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(*level as f32 * size * 1.35 + 2.0);
+                    let row_h = (size * LINE).round();
+                    let numbered = marker.ends_with('.');
+                    let w = if numbered { size * 1.6 } else { size * 1.25 };
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(w, row_h), Sense::hover());
+                    let fs = if numbered { size * 0.95 } else if marker == "•" || marker == "◦" { size * 1.05 } else { size * 0.95 };
+                    ui.painter().text(egui::pos2(r.min.x, r.center().y), egui::Align2::LEFT_CENTER, marker, FontId::proportional(fs), *color);
+                    ui.vertical(|ui| para_ui(ui, para));
+                });
+            }
             Node::Quote(pa) => {
                 egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 0, top: 2, bottom: 2 }).show(ui, |ui| {
                     let top = ui.cursor().min;
@@ -423,7 +469,6 @@ pub fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette, id_salt: usi
                 });
             }
         }
-        ui.add_space(6.0);
     }
 }
 
@@ -556,7 +601,7 @@ mod tests {
     use crate::ui::theme::DARK;
 
     fn texts(nodes: &[Node]) -> Vec<String> {
-        nodes.iter().map(|n| match n { Node::Text(p) | Node::Quote(p) => p.job.text.clone(), Node::Code { text, .. } => format!("CODE:{text}"), Node::Table { rows, .. } => format!("TABLE:{}x{}", rows.len(), rows[0].len()), Node::Rule => "RULE".into() }).collect()
+        nodes.iter().map(|n| match n { Node::Text(p) | Node::Quote(p) | Node::Heading(p, _) => p.job.text.clone(), Node::Item { marker, para, .. } => format!("{marker}  {}", para.job.text), Node::Code { text, .. } => format!("CODE:{text}"), Node::Table { rows, .. } => format!("TABLE:{}x{}", rows.len(), rows[0].len()), Node::Rule => "RULE".into() }).collect()
     }
 
     #[test]
@@ -565,7 +610,7 @@ mod tests {
         assert_eq!(texts(&n), vec!["TABLE:3x2".to_string(), "nach".into()]);
         if let Node::Table { align, rows } = &n[0] {
             assert!(matches!(align[1], Align::Right));
-            assert_eq!(rows[1][1].job.text, "x|y");
+            assert_eq!(rows[1][1].job.text.trim(), "x|y");
         }
         // ohne Trennzeile kein Tabelle
         assert_eq!(texts(&parse_md("a | b", &DARK, 15.0)), vec!["a | b".to_string()]);
@@ -606,3 +651,27 @@ mod tests {
 }
 
 // change 001 - Markdown ausgelagert: Tabellen als Raster, klickbare Links und URLs, Checkboxen, verschachtelte Listen, fett-kursiv, durchgestrichen, Syntax-Highlighting, Kopieren mit Bestaetigung
+
+#[cfg(test)]
+mod sample {
+    /// Hilfstest: legt eine Beispiel-Session für Screenshots an (`KATANA_DATA_DIR` setzen, mit --ignored starten).
+    #[test]
+    #[ignore]
+    fn gen_sample_session() {
+        use crate::core::*;
+        let mut s = crate::store::settings::Settings::load();
+        s.code_mode = false;
+        s.setup_dismissed = true;
+        s.save().unwrap();
+        let mut cfg = SessionConfig::new(BackendKind::Cli, "default".into(), std::env::temp_dir(), PermissionMode::Default);
+        cfg.chat_only = true;
+        let mut rec = crate::store::sessions::new_record(cfg);
+        rec.title = "Markdown-Beispiel".into();
+        rec.updated_unix = 4_000_000_000;
+        rec.blocks.push(Block::User("Zeig mir mal, wie Markdown aussieht".into()));
+        rec.blocks.push(Block::Assistant(include_str!("../../docs/md-sample.md").into()));
+        crate::store::sessions::Store::open_default().save(&rec).unwrap();
+    }
+}
+// change 002 - Feinschliff: haengende Einrueckung fuer Listen, Abstaende je Blocktyp, ruhiger Inline-Code mit Innenabstand, echte Kursivschnitte, Zeilenabstand 1.5
+// change 003 - Hilfstest gen_sample_session legt eine Beispiel-Session fuer Screenshots an

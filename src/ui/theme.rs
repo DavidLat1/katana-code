@@ -77,6 +77,10 @@ pub fn pal_ui(ui: &egui::Ui) -> &'static Palette { pal(ui.visuals().dark_mode) }
 pub fn serif() -> FontFamily { FontFamily::Name("Serif".into()) }
 
 pub fn bold() -> FontFamily { FontFamily::Name("Bold".into()) }
+/// Kursiv (Segoe UI Italic).
+pub fn italic() -> FontFamily { FontFamily::Name("Italic".into()) }
+/// Halbfett-kursiv.
+pub fn bold_italic() -> FontFamily { FontFamily::Name("BoldItalic".into()) }
 
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -95,6 +99,10 @@ fn load_fonts(ctx: &egui::Context) {
     let mono = add("consolas", "consola.ttf");
     let emoji = add("segoeemoji", "seguiemj.ttf");
     let bold_ok = add("segoebold", "segoeuib.ttf");
+    // Halbfett wirkt ruhiger als Fett (wie in der Claude-App); echte Kursivschnitte statt schräggestellter Schrift
+    let semi_ok = add("segoesemi", "seguisb.ttf");
+    let italic_ok = add("segoeitalic", "segoeuii.ttf");
+    let semi_italic_ok = add("segoesemiitalic", "seguisbi.ttf");
     let sym = add("segoesym", "seguisym.ttf");
     if sans {
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
@@ -110,11 +118,16 @@ fn load_fonts(ctx: &egui::Context) {
         fonts.families.entry(FontFamily::Proportional).or_default().push("segoeemoji".into());
         fonts.families.entry(FontFamily::Monospace).or_default().push("segoeemoji".into());
     }
-    if bold_ok {
-        fonts.families.insert(bold(), vec!["segoebold".into(), "segoe".into()]);
-    } else {
-        fonts.families.insert(bold(), vec!["segoe".into()]);
-    }
+    let mut fam = |name: FontFamily, keys: &[(&str, bool)]| {
+        let mut v: Vec<String> = keys.iter().filter(|(_, ok)| *ok).map(|(k, _)| k.to_string()).collect();
+        if sans { v.push("segoe".into()); }
+        if sym { v.push("segoesym".into()); }
+        if emoji { v.push("segoeemoji".into()); }
+        fonts.families.insert(name, v);
+    };
+    fam(bold(), &[("segoesemi", semi_ok), ("segoebold", bold_ok)]);
+    fam(italic(), &[("segoeitalic", italic_ok)]);
+    fam(bold_italic(), &[("segoesemiitalic", semi_italic_ok), ("segoeitalic", italic_ok)]);
     let mut serif_list: Vec<String> = Vec::new();
     if serif_ok { serif_list.push("georgia".into()); }
     if let Some(p) = fonts.families.get(&FontFamily::Proportional) { serif_list.extend(p.iter().cloned()); }
@@ -228,3 +241,4 @@ pub fn snapped_pad(ui: &egui::Ui, pad: f32) -> f32 {
 // change 003 - Theme fest setzen statt dem System-Theme zu folgen - Akzentfarben greifen jetzt ueberall
 // change 004 - Schiebereglerspur sichtbar und mit Akzentfarbe gefuellt
 // change 005 - snap und snapped_pad - zentrierte Spalten auf ganze Pixel
+// change 006 - Halbfett statt Fett, echte Kursivschnitte fuer den Chat
