@@ -56,6 +56,10 @@ pub struct ChatState {
     card: CardState,
     /// Turn-Statistik: (Blockanzahl am Turn-Ende, Dauer ms, Output-Tokens, Kosten USD).
     pub turn_stats: Vec<(usize, u64, u64, f64)>,
+    /// Aufgeklappte Gruppen von Tool-Aufrufen (Index des ersten Aufrufs).
+    groups_open: std::collections::HashSet<usize>,
+    /// Denkblöcke: Beginn und Dauer in Sekunden (nur für live gesehene Blöcke).
+    thinking: HashMap<usize, (f64, Option<f64>)>,
 }
 
 /// Eingaben auf der Rückfrage-Karte (Feedback-Text, gewählte Optionen).
@@ -73,7 +77,7 @@ pub struct CardState {
 
 impl Default for ChatState {
     fn default() -> Self {
-        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None, jump_to: None, card: CardState::default(), turn_stats: vec![] }
+        Self { groups_open: Default::default(), thinking: Default::default(), heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None, jump_to: None, card: CardState::default(), turn_stats: vec![] }
     }
 }
 
@@ -89,6 +93,8 @@ impl ChatState {
         self.heights.clear();
         self.open.clear();
         self.md.clear();
+        self.groups_open.clear();
+        self.thinking.clear();
     }
 }
 
@@ -110,6 +116,77 @@ fn truncate_lines(s: &str, max_lines: usize, max_bytes: usize) -> (&str, bool) {
 // ---------------------------------------------------------------- Show
 
 const GAP: f32 = 18.0;
+
+/// Gruppen aus mindestens zwei aufeinanderfolgenden, fertigen Tool-Aufrufen: je Block der Index des ersten Aufrufs.
+pub fn tool_groups(blocks: &[Block]) -> Vec<Option<usize>> {
+    let mut out = vec![None; blocks.len()];
+    let done = |b: &Block| matches!(b, Block::Tool { output: Some(_), name, .. } if name != "TodoWrite" && name != "Task" && name != "Agent");
+    let mut i = 0;
+    while i < blocks.len() {
+        if done(&blocks[i]) {
+            let mut j = i;
+            while j < blocks.len() && done(&blocks[j]) { j += 1; }
+            if j - i >= 2 { for k in i..j { out[k] = Some(i); } }
+            i = j;
+        } else { i += 1; }
+    }
+    out
+}
+
+/// Zusammenfassung einer Gruppe: „3 Dateien gelesen · 2 bearbeitet · 1 Befehl“ und Anzahl Fehler.
+pub fn group_summary(blocks: &[Block]) -> (String, usize) {
+    let (mut read, mut edit, mut cmd, mut search, mut web, mut other, mut err) = (0, 0, 0, 0, 0, 0, 0);
+    for b in blocks {
+        if let Block::Tool { name, is_error, .. } = b {
+            if *is_error { err += 1; }
+            match name.as_str() {
+                "Read" => read += 1,
+                "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => edit += 1,
+                "Bash" => cmd += 1,
+                "Grep" | "Glob" => search += 1,
+                "WebFetch" | "WebSearch" => web += 1,
+                _ => other += 1,
+            }
+        }
+    }
+    let n = |c: usize, one: (&'static str, &'static str), many: (&'static str, &'static str)| -> Option<String> {
+        if c == 0 { return None; }
+        let (de, en) = if c == 1 { one } else { many };
+        Some(format!("{c} {}", tr(de, en)))
+    };
+    let parts: Vec<String> = [
+        n(read, ("Datei gelesen", "file read"), ("Dateien gelesen", "files read")),
+        n(edit, ("Datei bearbeitet", "file edited"), ("Dateien bearbeitet", "files edited")),
+        n(cmd, ("Befehl", "command"), ("Befehle", "commands")),
+        n(search, ("Suche", "search"), ("Suchen", "searches")),
+        n(web, ("Webseite", "web page"), ("Webseiten", "web pages")),
+        n(other, ("Werkzeug", "tool"), ("Werkzeuge", "tools")),
+    ].into_iter().flatten().collect();
+    (parts.join(" · "), err)
+}
+
+/// Was passiert gerade? Aus dem letzten offenen Tool-Aufruf, z. B. „Liest src/main.rs“.
+pub fn live_status(blocks: &[Block]) -> Option<String> {
+    match blocks.last()? {
+        Block::Tool { name, input, output: None, .. } => {
+            let s = tool_summary(name, input);
+            let s: String = s.lines().next().unwrap_or("").chars().take(70).collect();
+            let verb = match name.as_str() {
+                "Read" => tr("Liest", "Reading"),
+                "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => tr("Bearbeitet", "Editing"),
+                "Bash" => tr("Führt aus:", "Running"),
+                "Grep" | "Glob" => tr("Sucht nach", "Searching for"),
+                "WebFetch" => tr("Ruft ab:", "Fetching"),
+                "WebSearch" => tr("Sucht im Web nach", "Searching the web for"),
+                "Task" | "Agent" => tr("Subagent:", "Subagent:"),
+                _ => return Some(format!("{name} {s}").trim().to_string()),
+            };
+            Some(format!("{verb} {s}").trim().to_string())
+        }
+        Block::Thinking(_) => Some(tr("Denkt nach", "Thinking").to_string()),
+        _ => None,
+    }
+}
 const COL_MAX: f32 = 780.0;
 
 /// Tool-Aufrufe von Subagents je Task-Aufruf (id -> [(Tool, Input)]).
@@ -135,25 +212,42 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
 
     let style_key = (ui.visuals().dark_mode, (st.font_size * 10.0) as i32);
     let mut dirty = false;
+    let groups = tool_groups(blocks);
+    let hidden = |st: &ChatState, i: usize| groups[i].is_some_and(|g| g != i && !st.groups_open.contains(&g));
+    let status = live_status(blocks);
     let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
     if let Some(off) = st.jump_to.take() { area = area.vertical_scroll_offset(off); }
     let out = area
         .show_viewport(ui, |ui, viewport| {
             let n_extra = if perm.is_some() || streaming { 1 } else { 0 };
-            let total: f32 = st.heights.iter().map(|h| h + GAP).sum::<f32>() + if n_extra > 0 { st.extra_h + GAP } else { 0.0 } + 24.0;
+            let total: f32 = (0..blocks.len()).map(|i| if hidden(st, i) { 0.0 } else { st.heights[i] + GAP }).sum::<f32>() + if n_extra > 0 { st.extra_h + GAP } else { 0.0 } + 24.0;
             ui.set_min_height(total);
             ui.set_min_width(avail);
             let origin = ui.min_rect().min;
             let mut y = 12.0f32;
             let (vmin, vmax) = (viewport.min.y - 400.0, viewport.max.y + 400.0);
             for i in 0..blocks.len() {
+                if hidden(st, i) { st.heights[i] = 0.0; continue; }
                 let h = st.heights[i];
                 if y + h >= vmin && y <= vmax {
                     let min = egui::pos2(theme::snap(ui, origin.x + x_off), theme::snap(ui, origin.y + y));
                     let rect = egui::Rect::from_min_size(min, Vec2::new(col_w, 10.0));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                     child.set_width(col_w);
-                    render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..], subs, &mut actions);
+                    let mut show_block = true;
+                    if groups[i] == Some(i) {
+                        // Kopfzeile der Gruppe; zugeklappt ersetzt sie alle Karten
+                        let len = groups[i..].iter().take_while(|g| **g == Some(i)).count();
+                        let open = st.groups_open.contains(&i);
+                        if group_header(&mut child, i, &blocks[i..i + len], open) {
+                            if open { st.groups_open.remove(&i); } else { st.groups_open.insert(i); }
+                            dirty = true;
+                        }
+                        if open { child.add_space(6.0); } else { show_block = false; }
+                    }
+                    if show_block {
+                        render_block(&mut child, st, i, &blocks[i], style_key, streaming && i + 1 == blocks.len(), &blocks[..], subs, &mut actions);
+                    }
                     let nh = child.min_rect().height().max(8.0);
                     if (nh - h).abs() > 0.5 { st.heights[i] = nh; dirty = true; }
                 }
@@ -169,7 +263,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
                     let fs = st.font_size;
                     permission_card(&mut child, &mut st.card, pv, fs, &mut actions);
                 } else {
-                    working_indicator(&mut child, st.streaming_since);
+                    working_indicator(&mut child, st.streaming_since, status.as_deref());
                 }
                 let nh = child.min_rect().height();
                 if (nh - st.extra_h).abs() > 0.5 { st.extra_h = nh; dirty = true; }
@@ -200,7 +294,22 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
     actions
 }
 
-fn working_indicator(ui: &mut egui::Ui, since: Option<f64>) {
+/// Kopfzeile einer Gruppe von Tool-Aufrufen. Gibt true bei Klick zurück.
+fn group_header(ui: &mut egui::Ui, idx: usize, run: &[Block], open: bool) -> bool {
+    let p = pal_ui(ui);
+    let (txt, err) = group_summary(run);
+    let r = ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        icons::paint(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, rect.center(), 13.0, p.dim);
+        ui.label(RichText::new(txt).size(13.0).color(p.dim));
+        if err > 0 { ui.label(RichText::new(format!("· {err} {}", tr("Fehler", "errors"))).size(13.0).color(p.red)); }
+    }).response;
+    let click = ui.interact(r.rect, egui::Id::unique(("kt_group_head", idx)), Sense::click());
+    if click.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    click.clicked()
+}
+
+fn working_indicator(ui: &mut egui::Ui, since: Option<f64>, status: Option<&str>) {
     let p = pal_ui(ui);
     let now = ui.input(|i| i.time);
     const FRAMES: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
@@ -211,7 +320,8 @@ fn working_indicator(ui: &mut egui::Ui, since: Option<f64>) {
     let i = ((secs / 4) as usize) % verbs_de.len();
     ui.horizontal(|ui| {
         ui.label(RichText::new(f).size(18.0).color(p.accent));
-        ui.label(RichText::new(format!("{}…", if super::i18n::en() { verbs_en[i] } else { verbs_de[i] })).color(p.accent));
+        let verb = status.map(String::from).unwrap_or_else(|| (if super::i18n::en() { verbs_en[i] } else { verbs_de[i] }).to_string());
+        ui.add(egui::Label::new(RichText::new(format!("{verb} …")).color(p.accent)).truncate());
         ui.label(RichText::new(format!("{secs}s · {}", tr("Esc zum Stoppen", "Esc to stop"))).size(12.0).color(p.dim));
     });
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -545,11 +655,26 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
             }
         }
         Block::Thinking(t) => {
+            // Dauer messen, solange der Block live ist
+            let now = ui.input(|i| i.time);
+            // nur live gesehene Blöcke bekommen eine Dauer (alte Sessions zeigen „Gedankengang“)
+            if live_last { st.thinking.entry(idx).or_insert((now, None)); }
+            else if let Some(e) = st.thinking.get_mut(&idx) { if e.1.is_none() { e.1 = Some(now - e.0); } }
+            let (start, dur) = st.thinking.get(&idx).copied().unwrap_or((now, None));
+            let secs = (now - start).max(0.0);
+            let label = if live_last { format!("{} {:.0} s", tr("Denkt nach …", "Thinking …"), secs) }
+                else if let Some(d) = dur { format!("{} {:.0} s {}", tr("Hat", "Thought for"), d.max(1.0), tr("nachgedacht", "")).trim().to_string() }
+                else { tr("Gedankengang", "Thought process").to_string() };
             let open = st.open.entry(idx).or_insert(false);
-            let head = format!("{}  {}", if *open { "▾" } else { "▸" }, if live_last { tr("Denkt nach…", "Thinking…") } else { tr("Gedankengang", "Thought process") });
-            if ui.add(egui::Label::new(RichText::new(head).italics().color(p.dim)).sense(Sense::click())).clicked() {
-                *open = !*open;
-            }
+            let r = ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint(ui.painter(), if *open { Icon::ChevronDown } else { Icon::ChevronRight }, rect.center(), 13.0, p.dim);
+                ui.label(RichText::new(label).size(13.0).color(p.dim));
+            }).response;
+            if live_last { ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); }
+            let click = ui.interact(r.rect, egui::Id::unique(("kt_think", idx)), Sense::click());
+            if click.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if click.clicked() { *open = !*open; }
             if *open {
                 let (s, cut) = truncate_lines(t, 400, 40_000);
                 ui.horizontal(|ui| {
@@ -618,15 +743,16 @@ pub fn tool_summary(name: &str, input: &serde_json::Value) -> String {
     }
 }
 
-fn tool_icon(name: &str) -> &'static str {
+/// Vektor-Icon je Werkzeug (statt Emojis, die egui nicht überall darstellt).
+fn tool_icon(name: &str) -> Icon {
     match name {
-        "Bash" => "❯",
-        "Read" => "📄",
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "✎",
-        "Grep" | "Glob" => "🔍",
-        "WebFetch" | "WebSearch" => "🌐",
-        "Task" | "Agent" => "🤖",
-        _ => "⚙",
+        "Bash" => Icon::Terminal,
+        "Read" => Icon::File,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => Icon::Pencil,
+        "Grep" | "Glob" => Icon::Search,
+        "WebFetch" | "WebSearch" => Icon::Globe,
+        "Task" | "Agent" => Icon::Bot,
+        _ => Icon::Gear,
     }
 }
 
@@ -642,7 +768,8 @@ fn tool_card(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, name: &str, inpu
     let r = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         let head = ui.horizontal(|ui| {
-            ui.label(RichText::new(tool_icon(name)).color(p.accent));
+            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            icons::paint(ui.painter(), tool_icon(name), ir.center(), 14.0, p.accent);
             ui.label(RichText::new(name).strong());
             ui.label(RichText::new(&one_line).color(p.dim).monospace().size(st.font_size * 0.85));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -769,6 +896,23 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
     });
 }
 
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    use serde_json::json;
+    fn t(name: &str, done: bool) -> Block { Block::Tool { id: name.into(), name: name.into(), input: json!({}), output: done.then(|| "ok".into()), is_error: false } }
+    #[test]
+    fn groups_need_two_finished_tools() {
+        let b = vec![Block::User("x".into()), t("Read", true), t("Read", true), t("Edit", true), Block::Assistant("a".into()), t("Bash", true), t("Bash", false)];
+        let g = tool_groups(&b);
+        assert_eq!(g, vec![None, Some(1), Some(1), Some(1), None, None, None]);
+        let (s, err) = group_summary(&b[1..4]);
+        assert!(s.contains('2') && s.contains('1'), "{s}");
+        assert_eq!(err, 0);
+        assert!(live_status(&b).is_some_and(|s| !s.is_empty()));
+    }
+}
+
 // change 001 - chat.rs: virtualisierte Liste, Markdown-Cache, Tool-Karten, Diff, Permission-Karte
 // change 002 - Begruessung mit Vorschlaegen, Nutzer-Blase rechts, Kopieren und Erneut-senden unter Antworten, Claude-Animation mit Sekunden, Deutsch und Englisch
 // change 003 - Chat-Spalte auf ganze Pixel - Fix fuer unscharfen Text im Fenstermodus
@@ -780,3 +924,4 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 008 - Subagent-Fortschritt unter Task-Karten, Bash-Ausgabe immer sichtbar, TodoWrite als Checkliste
 // change 010 - Bearbeiten-Stift und Kopieren an eigenen Nachrichten, Retry-Icon
 // change 011 - Dauer, Tokens und Kosten des Turns unter der Antwort
+// change 012 - Tool-Aufrufe gruppiert mit Zusammenfassung, Statuszeile mit aktueller Taetigkeit, Denkdauer, Vektor-Icons statt Emojis

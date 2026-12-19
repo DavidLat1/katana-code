@@ -3,7 +3,7 @@ use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal, Pencil, Paperclip, Retry }
+pub enum Icon { Plus, Folder, Branch, Gear, Search, ChevronDown, Chat, Code, ArrowUp, ArrowDown, Stop, Copy, Check, Clock, Sparkle, Terminal, Pencil, Paperclip, Retry, File, Globe, Bot, ChevronRight }
 
 pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
     let s = size / 16.0; // design grid: 16x16
@@ -84,6 +84,27 @@ pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
                 p.line_segment([c + d * 1.2 * s, c + d * 3.8 * s], st);
             }
         }
+        Icon::File => {
+            p.add(Shape::line(vec![at(4.0, 2.0), at(9.5, 2.0), at(12.5, 5.0), at(12.5, 14.0), at(4.0, 14.0), at(4.0, 2.0)], st));
+            p.add(Shape::line(vec![at(9.5, 2.0), at(9.5, 5.0), at(12.5, 5.0)], st));
+        }
+        Icon::Globe => {
+            p.circle_stroke(at(8.0, 8.0), 6.0 * s, st);
+            p.line_segment([at(2.0, 8.0), at(14.0, 8.0)], st);
+            let pts: Vec<Pos2> = (0..=16).map(|i| { let a = std::f32::consts::PI * (i as f32 / 16.0 - 0.5); at(8.0 + 2.6 * a.cos(), 8.0 + 6.0 * a.sin()) }).collect();
+            p.add(Shape::line(pts.clone(), st));
+            p.add(Shape::line(pts.iter().map(|q| pos2(2.0 * c.x - q.x, q.y)).collect(), st));
+        }
+        Icon::Bot => {
+            p.rect_stroke(egui::Rect::from_min_max(at(3.0, 5.0), at(13.0, 13.0)), 2.5 * s, st, egui::StrokeKind::Middle);
+            p.line_segment([at(8.0, 5.0), at(8.0, 2.5)], st);
+            p.circle_filled(at(8.0, 2.2), 1.0 * s, col);
+            p.circle_filled(at(6.0, 9.0), 1.1 * s, col);
+            p.circle_filled(at(10.0, 9.0), 1.1 * s, col);
+        }
+        Icon::ChevronRight => {
+            p.add(Shape::line(vec![at(6.0, 4.0), at(10.0, 8.0), at(6.0, 12.0)], st));
+        }
         Icon::Terminal => {
             p.add(Shape::line(vec![at(3.0, 4.5), at(7.0, 8.0), at(3.0, 11.5)], st));
             p.line_segment([at(8.5, 12.0), at(13.0, 12.0)], st);
@@ -117,3 +138,4 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, tip: &str) -> egui::Resp
 // change 001 - icons.rs: eigene Vektor-Icons statt unzuverlaessiger Font-Glyphen
 // change 002 - ArrowDown
 // change 003 - Icons Stift, Bueroklammer, Erneut
+// change 004 - Icons Datei, Globus, Bot und Pfeil rechts fuer Tool-Karten
