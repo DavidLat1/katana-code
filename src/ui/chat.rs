@@ -619,7 +619,18 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
                 ui.set_max_width(w);
                 egui::Frame::new().fill(p.user_bg).corner_radius(16).inner_margin(egui::Margin::symmetric(16, 11)).show(ui, |ui| {
                     ui.set_max_width(w * 0.82);
-                    ui.add(egui::Label::new(RichText::new(text.as_str()).size(fs)).wrap());
+                    // lange Einfügungen (Logs, Code) eingeklappt mit „Mehr anzeigen“
+                    let (short, long) = collapse_text(text, 12);
+                    let expanded = *st.open.get(&idx).unwrap_or(&false);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(if long && !expanded { short } else { text.as_str() }).size(fs)).wrap());
+                        if long {
+                            let n = text.lines().count();
+                            let lbl = if expanded { tr("Weniger anzeigen", "Show less").to_string() } else { format!("{} · {n} {}", tr("Mehr anzeigen", "Show more"), tr("Zeilen", "lines")) };
+                            let r = ui.add(egui::Label::new(RichText::new(lbl).size(12.5).color(p.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if r.clicked() { st.open.insert(idx, !expanded); }
+                        }
+                    });
                 });
                 // Aktionen links neben der Blase: Platz immer reserviert (feste Zeilenhöhe), sichtbar beim Überfahren
                 let row_hover = ui.ui_contains_pointer();
@@ -745,6 +756,16 @@ fn markdown(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, text: &str, key: 
     }
     let entry = &st.md[&idx];
     render_nodes(ui, &entry.nodes, p, idx);
+}
+
+/// Erste Zeilen eines langen Textes; true, wenn es mehr als `max` Zeilen (oder sehr viele Zeichen) sind.
+pub fn collapse_text(text: &str, max: usize) -> (&str, bool) {
+    let limit = 1200;
+    let mut end = text.len();
+    if let Some((i, _)) = text.match_indices(char::from(10)).nth(max.saturating_sub(3)) { end = i; }
+    if end > limit { end = text.char_indices().map(|(i, _)| i).take_while(|i| *i <= limit).last().unwrap_or(0); }
+    let long = text.lines().count() > max || text.len() > limit + 200;
+    (if long { &text[..end] } else { text }, long)
 }
 
 /// Antwort wegen der maximalen Länge abgeschnitten?
@@ -945,6 +966,10 @@ mod group_tests {
         let g = tool_groups(&b);
         assert_eq!(g, vec![None, Some(1), Some(1), Some(1), None, None, None]);
         assert!(is_cut_error("Antwort wegen max_tokens abgeschnitten."));
+        let log: String = (0..30).map(|i| format!("zeile {i}\n")).collect();
+        let (short, long) = collapse_text(&log, 12);
+        assert!(long && short.lines().count() == 10, "{short}");
+        assert_eq!(collapse_text("kurz", 12), ("kurz", false));
         assert!(!is_cut_error("Netzwerkfehler"));
         let (s, err) = group_summary(&b[1..4]);
         assert!(s.contains('2') && s.contains('1'), "{s}");
@@ -966,3 +991,4 @@ mod group_tests {
 // change 011 - Dauer, Tokens und Kosten des Turns unter der Antwort
 // change 012 - Tool-Aufrufe gruppiert mit Zusammenfassung, Statuszeile mit aktueller Taetigkeit, Denkdauer, Vektor-Icons statt Emojis
 // change 013 - Weiter-Knopf bei abgeschnittener Antwort, Pille Neue Antwort beim Hochscrollen waehrend des Streamens
+// change 014 - lange eigene Nachrichten eingeklappt mit Mehr anzeigen
