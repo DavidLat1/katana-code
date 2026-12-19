@@ -106,6 +106,8 @@ enum GitMsg {
     Quick(std::path::PathBuf, Option<ui::side_panel::QuickGit>),
     PanelDiff(String, String),
     CliVersion(Result<String, String>),
+    /// Automatisch erzeugter Titel: lokale Session-ID, Titel.
+    Title(String, String),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -730,6 +732,7 @@ impl App {
         let mut restart: Vec<usize> = vec![];
         let mut infos: Vec<String> = vec![];
         let mut notices: Vec<(String, String)> = vec![];
+        let mut titles: Vec<(String, PathBuf, String)> = vec![];
         let mut plan: Option<String> = None;
         let mut new_models: Option<Vec<ModelInfo>> = None;
         for (li, l) in self.live.iter_mut().enumerate() {
@@ -789,6 +792,10 @@ impl App {
                         }
                         l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); notify = true; l.note = None; l.perms.clear();
                         l.rec.tokens_in += input_tokens; l.rec.tokens_out += output_tokens; l.rec.turns += 1;
+                        if l.rec.turns == 1 && crate::store::sessions::has_auto_title(&l.rec) {
+                            let first = l.rec.blocks.iter().find_map(|b| if let Block::User(t) = b { Some(t.clone()) } else { None }).unwrap_or_default();
+                            if !first.trim().is_empty() { titles.push((l.rec.id.clone(), l.rec.cfg.cwd.clone(), crate::store::sessions::title_prompt(&first, last))); }
+                        }
                         if l.rec.last_context == 0 { l.rec.last_context = input_tokens; }
                         if l.pending_restart { l.pending_restart = false; restart.push(li); }
                         else { l.send_cmd(BackendCmd::QueryUsage); }
@@ -799,6 +806,18 @@ impl App {
                     }
                     UiEvent::Closed => { l.running = false; l.handle = None; l.perms.clear(); }
                 }
+            }
+        }
+        if self.settings.auto_titles {
+            for (id, cwd, prompt) in titles {
+                let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let cwd = if cwd.is_dir() { cwd } else { std::env::temp_dir() };
+                    if let Ok(raw) = backend::cli::ask_once(&cwd, &prompt) {
+                        let t = crate::store::sessions::clean_title(&raw);
+                        if !t.is_empty() { let _ = tx.send(GitMsg::Title(id, t)); ctx.request_repaint(); }
+                    }
+                });
             }
         }
         if notify { self.notify = true; self.quick_at = None; }
@@ -981,6 +1000,14 @@ impl App {
                 }
                 GitMsg::PanelDiff(f, d) => self.panel.diff = Some((f, d)),
                 GitMsg::CliVersion(r) => self.set_view.cli_version = Some(r),
+                GitMsg::Title(id, title) => {
+                    if let Some(l) = self.live.iter_mut().find(|l| l.rec.id == id) {
+                        if crate::store::sessions::has_auto_title(&l.rec) {
+                            l.rec.title = title;
+                            if self.store.save(&l.rec).is_ok() { self.index_dirty = true; }
+                        }
+                    }
+                }
                 GitMsg::Info(i) => if !i.is_empty() { if i.starts_with("Fehler") { self.toasts.error(&self.ctx, i.clone()); } else { self.toasts.info(&self.ctx, i.clone()); } self.git.info = i },
                 GitMsg::Message(m) => self.git.message = m,
                 GitMsg::Prs(r) => match r { Ok(v) => self.git.prs = Some(v), Err(e) => { self.git.prs = Some(vec![]); self.toasts.error(&self.ctx, e); } },
@@ -1524,3 +1551,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 024 - Tray-Symbol mit Status, Windows-Benachrichtigungen, Befehlspalette Strg+Shift+P, Design wie Windows, App-Symbol
 // change 025 - Einrichtungskarte beim ersten Start, CLI-Pfad waehlen und testen, globale CLAUDE.md, Sessions loeschen und CLI-Sessions zurueckholen
 // change 026 - Turn-Statistik unter Antworten, Abo-Art aus der CLI, Fehler von Control-Requests als Hinweis, /thinking, toter Code entfernt
+// change 027 - Automatische Titel: nach der ersten Antwort schreibt Haiku einen kurzen Titel, manuelle Titel bleiben unberuehrt

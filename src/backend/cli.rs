@@ -52,6 +52,22 @@ pub fn program() -> PathBuf {
     CLI_PATH.get_or_init(|| Mutex::new(None)).lock().unwrap().clone().unwrap_or_else(|| PathBuf::from("claude"))
 }
 
+/// Einmalige Frage an Haiku über die CLI (ohne Werkzeuge, ohne MCP, ohne gespeicherte Session).
+pub fn ask_once(cwd: &std::path::Path, prompt: &str) -> anyhow::Result<String> {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new(program());
+    cmd.args(["-p", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config", "--tools", ""])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    let mut ch = cmd.spawn()?;
+    ch.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?.write_all(prompt.as_bytes())?;
+    let o = ch.wait_with_output()?;
+    anyhow::ensure!(o.status.success(), "claude -p fehlgeschlagen");
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
 fn raw_log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("KATANA_LOG_RAW").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false))
@@ -932,3 +948,4 @@ mod tests {
 // change 003 - Control-Protokoll: initialize, interrupt ohne Prozess-Kill, set_model, set_permission_mode, set_max_thinking_tokens, get_usage - rate_limit_event, Kontext aus message_start, Subagent-Tools, compact_boundary, Roh-Log KATANA_LOG_RAW, erweiterte Permission-Antworten, Bilder, Effort und disallowedTools, CLI-Pfad aus den Einstellungen
 // change 004 - MessageUuid aus assistant- und user-Zeilen, --resume-session-at mit --fork-session fuer Nachricht bearbeiten
 // change 005 - Aufraeumen: Testhilfe nur in Tests
+// change 006 - ask_once: einmalige Haiku-Anfrage ohne Werkzeuge und ohne gespeicherte Session

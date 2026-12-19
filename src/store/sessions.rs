@@ -50,6 +50,32 @@ pub fn title_from_text(t: &str) -> String {
 }
 
 /// Setzt Titel automatisch, solange er leer/Default ist und eine User-Nachricht existiert.
+/// Titel ist noch automatisch (Standard oder erste Zeile der ersten Nachricht) und darf ersetzt werden.
+pub fn has_auto_title(rec: &SessionRecord) -> bool {
+    if rec.title.trim().is_empty() || rec.title == DEFAULT_TITLE { return true; }
+    rec.blocks.iter().find_map(|b| if let Block::User(t) = b { Some(title_from_text(t)) } else { None })
+        .is_some_and(|t| t == rec.title)
+}
+
+/// Prompt für einen kurzen Titel aus der ersten Frage und dem Anfang der Antwort.
+pub fn title_prompt(user: &str, answer: &str) -> String {
+    let u: String = user.chars().take(1500).collect();
+    let a: String = answer.chars().take(1500).collect();
+    format!("Give this conversation a short title of 2 to 6 words, in the language of the user's message. \
+Reply with the title only: no quotes, no trailing period, no emoji.\n\nUser:\n{u}\n\nAssistant:\n{a}")
+}
+
+/// Antwort des Modells zu einem sauberen Titel machen (erste Zeile, ohne Anführungszeichen und Markdown).
+pub fn clean_title(raw: &str) -> String {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = line.strip_prefix("Title:").or_else(|| line.strip_prefix("Titel:")).unwrap_or(line).trim();
+    let t = line.trim_matches(|c: char| matches!(c, '"' | '\'' | '„' | '“' | '”' | '*' | '#' | '`') || c.is_whitespace());
+    let t = t.trim_end_matches(['.', '!', ':']).trim();
+    let mut s: String = t.chars().take(60).collect();
+    if t.chars().count() > 60 { s.push('…'); }
+    s
+}
+
 pub fn auto_title(rec: &mut SessionRecord) {
     if rec.title.trim().is_empty() || rec.title == DEFAULT_TITLE {
         if let Some(Block::User(t)) = rec.blocks.iter().find(|b| matches!(b, Block::User(_))) {
@@ -70,6 +96,30 @@ pub fn new_record(cfg: SessionConfig) -> SessionRecord {
         created_unix: t,
         updated_unix: t,
         total_cost_usd: 0.0, tokens_in: 0, tokens_out: 0, turns: 0, last_context: 0, turn_uuids: vec![], turn_stats: vec![],
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+    #[test]
+    fn clean_title_strips_noise() {
+        assert_eq!(clean_title("\"Rust-Fehler beheben.\"\n"), "Rust-Fehler beheben");
+        assert_eq!(clean_title("Titel: **Pläne für Berlin**"), "Pläne für Berlin");
+        assert_eq!(clean_title("\n\n  # Kurzer Titel  \nmehr"), "Kurzer Titel");
+        assert!(clean_title(&"x".repeat(100)).ends_with('…'));
+    }
+    #[test]
+    fn auto_title_detection() {
+        let mut cfg = SessionConfig::new(BackendKind::Cli, "default".into(), std::env::temp_dir(), PermissionMode::Default);
+        cfg.chat_only = true;
+        let mut rec = new_record(cfg);
+        assert!(has_auto_title(&rec));
+        rec.blocks.push(Block::User("Wie koche ich Reis?\nDetails".into()));
+        rec.title = "Wie koche ich Reis?".into();
+        assert!(has_auto_title(&rec));
+        rec.title = "Mein Reis".into();
+        assert!(!has_auto_title(&rec));
     }
 }
 
@@ -477,3 +527,4 @@ mod tests {
 // change 003 - CLI-Session-ID im Index, merge_cli fuer die Seitenleiste, abgebrochene Anfragen nicht als Titel
 // change 004 - Turn-uuids beim CLI-Import merken - fuer Nachricht bearbeiten
 // change 005 - Turn-Statistik
+// change 006 - has_auto_title, title_prompt und clean_title fuer automatische Titel per Haiku

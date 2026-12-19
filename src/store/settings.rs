@@ -56,6 +56,8 @@ pub struct Settings {
     pub setup_dismissed: bool,
     /// Abo-Art laut CLI (z. B. pro, max).
     pub plan: Option<String>,
+    /// Nach der ersten Antwort einen kurzen Titel von Haiku erzeugen lassen.
+    pub auto_titles: bool,
 }
 
 impl Default for Settings {
@@ -88,6 +90,7 @@ impl Default for Settings {
             tray_icon: true,
             setup_dismissed: false,
             plan: None,
+            auto_titles: true,
         }
     }
 }
@@ -232,3 +235,4 @@ mod tests {
 // change 007 - Theme System, Benachrichtigungen und Tray-Symbol schaltbar
 // change 008 - Einrichtungskarte ausblendbar
 // change 009 - Abo-Art merken
+// change 010 - Einstellung auto_titles

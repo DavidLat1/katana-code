@@ -130,6 +130,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                     if ui.checkbox(&mut s.notifications, "").changed() { a.push(SettingsAction::Changed); }
                 });
                 ui.separator();
+                row(ui, t("Automatische Titel", "Automatic titles"), t("Nach der ersten Antwort einen kurzen Titel mit Haiku erzeugen", "Let Haiku write a short title after the first answer"), |ui| {
+                    if ui.checkbox(&mut s.auto_titles, "").changed() { a.push(SettingsAction::Changed); }
+                });
+                ui.separator();
                 row(ui, t("Tray-Symbol", "Tray icon"), t("Status im Infobereich: arbeitet, wartet auf dich, bereit", "Status in the notification area: working, waiting for you, ready"), |ui| {
                     if ui.checkbox(&mut s.tray_icon, "").changed() { a.push(SettingsAction::Changed); }
                 });
@@ -295,3 +299,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 005 - Modell-Auswahl mit Anzeigenamen aus der CLI, Standard-Denkaufwand
 // change 006 - Design wie Windows, Schalter fuer Benachrichtigungen und Tray-Symbol
 // change 007 - CLI-Pfad waehlen und testen, globale CLAUDE.md bearbeiten, Datenschutz-Karte, neue Tastenkuerzel
+// change 008 - Schalter fuer automatische Titel
