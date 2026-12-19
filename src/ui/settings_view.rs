@@ -27,6 +27,8 @@ pub struct SettingsState {
     /// Status der Abo-CLIs (Codex, Antigravity): Version, Anmeldung, Kontingent. None = noch nicht geprüft.
     pub agents: Option<Vec<AgentStatus>>,
     agents_requested: bool,
+    /// Gewählte Unterseite.
+    pub page: Page,
 }
 
 #[derive(Clone)]
@@ -57,11 +59,57 @@ pub enum SettingsAction {
     TestProvider(String),
 }
 
-fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+/// Unterseiten der Einstellungen (linke Navigation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Page { #[default] General, Claude, Providers, Usage, Shortcuts, GitHub, Privacy, About }
+
+impl Page {
+    pub const ALL: [Page; 8] = [Page::General, Page::Claude, Page::Providers, Page::Usage, Page::Shortcuts, Page::GitHub, Page::Privacy, Page::About];
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::General => t("Allgemein", "General"), Page::Claude => "Claude", Page::Providers => t("KI-Anbieter", "AI providers"),
+            Page::Usage => t("Nutzung", "Usage"), Page::Shortcuts => t("Tastenkürzel", "Shortcuts"), Page::GitHub => "GitHub",
+            Page::Privacy => t("Datenschutz", "Privacy"), Page::About => t("Über", "About"),
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            Page::General => t("Sprache, Design, Schrift und Benachrichtigungen", "Language, theme, font and notifications"),
+            Page::Claude => t("Verbindung, Standardmodell, Modus und Claude CLI", "Connection, default model, mode and Claude CLI"),
+            Page::Providers => t("ChatGPT, Google, OpenRouter, lokale Modelle und mehr", "ChatGPT, Google, OpenRouter, local models and more"),
+            Page::Usage => t("Limits deines Claude-Abos", "Limits of your Claude plan"),
+            Page::Shortcuts => t("Alle Kürzel ansehen und neu belegen", "See and rebind all shortcuts"),
+            Page::GitHub => t("GitHub CLI für Repos und Pull Requests", "GitHub CLI for repos and pull requests"),
+            Page::Privacy => t("Gespeicherte Sessions verwalten", "Manage stored sessions"),
+            Page::About => t("Version und Datenordner", "Version and data folder"),
+        }
+    }
+}
+
+/// Linke Navigation: eine Zeile pro Unterseite.
+fn nav(ui: &mut egui::Ui, cur: &mut Page) {
     let p = theme::pal_ui(ui);
-    ui.add_space(14.0);
-    ui.label(RichText::new(title).size(12.5).strong().color(p.dim));
-    ui.add_space(4.0);
+    ui.add_space(18.0);
+    ui.label(RichText::new(t("Einstellungen", "Settings")).family(theme::serif()).size(22.0));
+    ui.add_space(12.0);
+    for pg in Page::ALL {
+        let sel = *cur == pg;
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+        if sel { ui.painter().rect_filled(rect, 8, p.card); }
+        else if r.hovered() { ui.painter().rect_filled(rect, 8, p.card_hover.gamma_multiply(0.6)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        if sel { ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 8.0), egui::vec2(3.0, 16.0)), 2, p.accent); }
+        ui.painter().text(rect.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, pg.label(), egui::FontId::proportional(13.5), if sel { p.text } else { p.dim });
+        if r.clicked() { *cur = pg; }
+        ui.add_space(2.0);
+    }
+}
+
+fn section(ui: &mut egui::Ui, cur: Page, this: Page, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    if cur != this { return; }
+    let p = theme::pal_ui(ui);
+    // der Seitentitel steht schon oben; der Abschnittstitel bleibt nur als Kennung
+    let _ = title;
+    ui.add_space(16.0);
     theme::card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         body(ui);
@@ -131,16 +179,24 @@ pub fn backend_label(b: &BackendKind) -> &'static str {
 pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<SettingsAction> {
     let mut a = Vec::new();
     let p = theme::pal_ui(ui);
-    let w = ui.available_width().min(720.0).round();
-    let pad = ((ui.available_width() - w) / 2.0).max(0.0);
-    ui.horizontal(|ui| {
+    // links Navigation, rechts die gewählte Seite (eigener Scrollbereich)
+    let nav_w = 190.0;
+    let total = ui.available_width();
+    let content_w = (total - nav_w - 40.0).clamp(320.0, 700.0).round();
+    let pad = ((total - nav_w - content_w) / 2.0 - 10.0).clamp(12.0, 80.0);
+    ui.horizontal_top(|ui| {
         ui.add_space(theme::snapped_pad(ui, pad));
+        ui.vertical(|ui| { ui.set_width(nav_w); nav(ui, &mut st.page); });
+        ui.add_space(24.0);
+        let page = st.page;
+        egui::ScrollArea::vertical().id_salt(("settings_page", page as u8)).show(ui, |ui| {
         ui.vertical(|ui| {
-            ui.set_width(w);
+            ui.set_width(content_w);
             ui.add_space(18.0);
-            ui.label(RichText::new(t("Einstellungen", "Settings")).family(theme::serif()).size(28.0));
+            ui.label(RichText::new(page.label()).family(theme::serif()).size(26.0));
+            ui.label(RichText::new(page.hint()).size(12.5).color(p.dim));
 
-            section(ui, t("ALLGEMEIN", "GENERAL"), |ui| {
+            section(ui, page, Page::General, t("ALLGEMEIN", "GENERAL"), |ui| {
                 row(ui, t("Sprache", "Language"), "", |ui| {
                     let mut ch = false;
                     ch |= ui.selectable_value(&mut s.language, Language::En, "English").changed();
@@ -173,7 +229,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 });
             });
 
-            section(ui, "CLAUDE", |ui| {
+            section(ui, page, Page::Claude, "CLAUDE", |ui| {
                 row(ui, t("Verbindung", "Connection"), t("Standard für neue Sessions", "Default for new sessions"), |ui| {
                     egui::ComboBox::from_id_salt("set_backend").selected_text(backend_label(&s.default_backend)).show_ui(ui, |ui| {
                         for b in [BackendKind::Cli, BackendKind::Api] {
@@ -244,7 +300,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 if !st.status.is_empty() { ui.label(RichText::new(&st.status).size(12.0).color(p.dim)); }
             });
 
-            section(ui, t("NUTZUNG", "USAGE"), |ui| {
+            section(ui, page, Page::Usage, t("NUTZUNG", "USAGE"), |ui| {
                 let list = crate::ui::usage::sorted(&s.limits_cache);
                 if list.is_empty() {
                     ui.label(RichText::new(t("Noch keine Daten. Die Limits deines Abos erscheinen nach der ersten Antwort über die Claude CLI.", "No data yet. Your plan limits appear after the first answer via the Claude CLI.")).size(12.5).color(p.dim));
@@ -258,13 +314,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 });
             });
 
-            section(ui, "GITHUB", |ui| {
+            section(ui, page, Page::GitHub, "GITHUB", |ui| {
                 row(ui, "GitHub CLI (gh)", st.gh_info.as_deref().unwrap_or(t("Für Repo-Erstellung und Pull Requests", "For repo creation and pull requests")), |ui| {
                     if ui.button(t("Status prüfen", "Check status")).clicked() { a.push(SettingsAction::CheckGh); }
                 });
             });
 
-            section(ui, t("DATENSCHUTZ", "PRIVACY"), |ui| {
+            section(ui, page, Page::Privacy, t("DATENSCHUTZ", "PRIVACY"), |ui| {
                 let n = s.hidden_sessions.len();
                 row(ui, &format!("{} ({n})", t("Ausgeblendete CLI-Sessions", "Hidden CLI sessions")), t("Gelöschte Sessions der Claude CLI wieder in der Liste zeigen", "Show deleted Claude CLI sessions in the list again"), |ui| {
                     if ui.add_enabled(n > 0, egui::Button::new(t("Zurückholen", "Restore"))).clicked() { a.push(SettingsAction::RestoreHidden); }
@@ -280,7 +336,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 });
             });
 
-            section(ui, t("ANBIETER", "PROVIDERS"), |ui| {
+            section(ui, page, Page::Providers, t("ANBIETER", "PROVIDERS"), |ui| {
                 use crate::providers::{self, Auth, KeySource};
                 ui.label(RichText::new(t(
                     "Andere Modelle per API-Key oder lokal. Werkzeuge und Modi funktionieren wie bei Claude. Code und Dateien gehen an den jeweiligen Anbieter – nur Ollama und LM Studio bleiben auf diesem PC. Keys liegen im Windows-Schlüsselbund.",
@@ -383,7 +439,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 }
             });
 
-            section(ui, t("TASTENKÜRZEL", "KEYBOARD SHORTCUTS"), |ui| {
+            section(ui, page, Page::Shortcuts, t("TASTENKÜRZEL", "KEYBOARD SHORTCUTS"), |ui| {
                 use crate::ui::keymap::{self, Action, Keymap};
                 ui.label(RichText::new(t("Auf ein Kürzel klicken und die neue Kombination drücken. Esc bricht ab.", "Click a shortcut and press the new combination. Esc cancels.")).size(12.0).color(p.dim));
                 ui.add_space(6.0);
@@ -448,12 +504,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 });
             });
 
-            section(ui, t("ÜBER", "ABOUT"), |ui| {
+            section(ui, page, Page::About, t("ÜBER", "ABOUT"), |ui| {
                 row(ui, &format!("Katana Code {}", env!("CARGO_PKG_VERSION")), t("Daten, Sessions und Einstellungen", "Data, sessions and settings"), |ui| {
                     if ui.button(t("Datenordner öffnen", "Open data folder")).clicked() { a.push(SettingsAction::OpenDataDir); }
                 });
             });
             ui.add_space(30.0);
+        });
         });
     });
     a
@@ -470,3 +527,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 009 - Tastenkuerzel frei belegbar: Aufnahme per Klick, Konflikte rot, einzeln oder alle zuruecksetzen
 // change 010 - Einstellungsseite Anbieter: Status, Key speichern oder entfernen, eigene URL, Verbindung testen, Link zum Key
 // change 011 - Abo-Anmeldung fuer Codex und Antigravity: Version, Anmeldestatus, Kontingent, Anmelden-Knopf
+// change 012 - Einstellungen mit linker Navigation und Unterseiten: Allgemein, Claude, KI-Anbieter, Nutzung, Tastenkuerzel, GitHub, Datenschutz, Ueber

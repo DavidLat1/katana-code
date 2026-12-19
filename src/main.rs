@@ -1465,7 +1465,7 @@ impl eframe::App for App {
                     });
                 }
                 sidebar::View::Git => egui::ScrollArea::vertical().show(ui, |ui| { git_actions = git_panel::show(ui, &mut self.git); }).inner,
-                sidebar::View::Settings => egui::ScrollArea::vertical().show(ui, |ui| { set_actions = settings_view::show(ui, &mut self.set_view, &mut self.settings); }).inner,
+                sidebar::View::Settings => { set_actions = settings_view::show(ui, &mut self.set_view, &mut self.settings); }
             }
         });
 
@@ -1526,7 +1526,7 @@ impl eframe::App for App {
                 input::InputAction::SetProviderModel(pv, m) => self.set_provider_model(idx, pv, m),
                 input::InputAction::SetAgentModel(k, m) => self.set_agent_model(idx, k, m),
                 input::InputAction::LoadProviderModels(pv) => self.fetch_provider_models(pv),
-                input::InputAction::OpenProviders => { self.side.view = sidebar::View::Settings; }
+                input::InputAction::OpenProviders => { self.side.view = sidebar::View::Settings; self.set_view.page = settings_view::Page::Providers; }
                 input::InputAction::SetEffort(e) => self.set_effort(idx, e),
                 input::InputAction::SetMode(m) => {
                     if m == PermissionMode::BypassPermissions { self.toasts.error(ui.ctx(), t("Achtung: Ohne Rückfrage führt Claude alles direkt aus.", "Careful: Claude now runs everything without asking.")); }
@@ -1773,3 +1773,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 030 - Andere Anbieter: OpenAI-kompatible Sessions starten, Verlauf als seed beim Start und beim Bearbeiten
 // change 031 - Anbieter in der Oberflaeche: Modelle laden, Modell eines Anbieters waehlen und zurueck zu Claude, Keys speichern und testen
 // change 032 - Codex und Antigravity als Backend: Start, Wechsel mit Verlaufsuebergabe, Modellwahl, Status und Anmeldung
+// change 033 - Einstellungen ohne aeusseren Scrollbereich, Anbieter hinzufuegen oeffnet direkt die Seite KI-Anbieter
