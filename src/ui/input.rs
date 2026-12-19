@@ -58,6 +58,8 @@ pub enum InputAction {
     SetModel(String),
     /// Modell eines anderen Anbieters: (Anbieter-ID, Modell).
     SetProviderModel(String, String),
+    /// Abo-CLI (Codex/Antigravity) mit Modell ("default" = Standard der CLI).
+    SetAgentModel(BackendKind, String),
     LoadProviderModels(String),
     OpenProviders,
     SetEffort(Option<String>),
@@ -128,8 +130,8 @@ fn model_menu(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo, actions:
     let matches = |e: &(String, String, String, bool)| q.is_empty() || e.0.to_lowercase().contains(&q) || e.1.to_lowercase().contains(&q) || e.2.to_lowercase().contains(&q);
     let mut close = false;
     let other = match info.backend { BackendKind::OpenAi { provider } => Some(provider.as_str()), _ => None };
-    let cur = if other.is_some() { "\u{0}" } else { cur };
-    if !info.providers.is_empty() { ui.label(RichText::new("Claude").size(11.5).color(p.dim)); }
+    let cur = if matches!(info.backend, BackendKind::Cli | BackendKind::Api) { cur } else { "\u{0}" };
+    if !info.providers.is_empty() || !info.agents.is_empty() { ui.label(RichText::new("Claude").size(11.5).color(p.dim)); }
     for e in entries.iter().filter(|e| !e.3 && matches(e)) {
         if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
     }
@@ -141,6 +143,30 @@ fn model_menu(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo, actions:
                 if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
             }
         });
+    }
+    // Abo-CLIs: Standardmodell, bekannte Modelle, frei eingegebenes Modell
+    for ag in info.agents {
+        let (title, key) = match ag { BackendKind::CodexCli => ("ChatGPT · Codex", "codex"), _ => ("Google · Antigravity", "agy") };
+        if !q.is_empty() && !title.to_lowercase().contains(&q) && !info.provider_models.get(key).is_some_and(|v| v.iter().any(|m| m.to_lowercase().contains(&q))) && q.contains(' ') { continue; }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(11.5).color(p.dim));
+            if key == "agy" && ui.add(egui::Button::new(RichText::new("↻").size(11.0).color(p.dim)).frame(false)).on_hover_text(t("Modelle neu laden", "Reload models")).clicked() {
+                actions.push(InputAction::LoadProviderModels(key.into()));
+            }
+        });
+        let on = info.backend == ag;
+        if q.is_empty() && menu_entry(ui, t("Standard", "Default"), t("Modell aus der Konfiguration der CLI", "Model from the CLI configuration"), on && (info.model.is_empty() || info.model == "default"), None, true) {
+            actions.push(InputAction::SetAgentModel(ag.clone(), "default".into())); close = true;
+        }
+        let models = info.provider_models.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        for m in models.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q)).take(if q.is_empty() { 6 } else { 30 }) {
+            if menu_entry(ui, m, "", on && info.model == m.as_str(), None, true) { actions.push(InputAction::SetAgentModel(ag.clone(), m.clone())); close = true; }
+        }
+        if !q.is_empty() && !q.contains(' ') && !models.iter().any(|m| m.to_lowercase() == q) {
+            let label = format!("„{}“ {}", st.model_search.trim(), t("verwenden", "use"));
+            if menu_entry(ui, &label, title, false, Some(p.dim), true) { actions.push(InputAction::SetAgentModel(ag.clone(), st.model_search.trim().to_string())); close = true; }
+        }
     }
     // Andere Anbieter: je eine Gruppe mit ihren Modellen
     for id in info.providers {
@@ -230,6 +256,11 @@ pub fn model_display_info(info: &InputInfo) -> String {
         let short = crate::providers::get(provider).map_or("API", |p| p.short);
         return format!("{short} · {}", short_model(info.model));
     }
+    if matches!(info.backend, BackendKind::CodexCli | BackendKind::Antigravity) {
+        let short = if *info.backend == BackendKind::CodexCli { "Codex" } else { "Antigravity" };
+        let m = if info.model.is_empty() || info.model == "default" { if info.actual_model.is_empty() { t("Standard", "Default") } else { info.actual_model } } else { info.model };
+        return format!("{short} · {m}");
+    }
     let m = if info.model.is_empty() || info.model == "default" { "default" } else { info.model };
     let base = model_display(m, info.models);
     // bei "Standard" das tatsächliche Modell zeigen
@@ -260,6 +291,8 @@ pub struct InputInfo<'a> {
     pub editing: bool,
     /// Git: Branch und Anzahl geänderter Dateien.
     pub git: Option<(&'a str, usize)>,
+    /// Installierte Abo-CLIs (Codex, Antigravity).
+    pub agents: &'a [BackendKind],
     /// Eingerichtete Anbieter (IDs) und ihre zwischengespeicherten Modelllisten.
     pub providers: &'a [String],
     pub provider_models: &'a std::collections::BTreeMap<String, Vec<String>>,
@@ -766,3 +799,4 @@ mod walk_tests {
 // change 006 - Bild-Anhaenge mit Vorschau-Kacheln, Einfuegen per Strg+V, Hinweis beim Bearbeiten einer frueheren Nachricht
 // change 007 - Branch und Aenderungen unter dem Composer, Dateien-Knopf, Dateiliste fuer den Dateibaum
 // change 008 - Modell-Menue mit Gruppen fuer andere Anbieter, Modelle laden, Chip mit Anbieter-Kuerzel
+// change 009 - Modell-Menue mit Codex und Antigravity: Standard, bekannte Modelle, eigenes Modell per Suche

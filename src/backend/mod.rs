@@ -2,4 +2,5 @@
 pub mod cli;
 pub mod api;
 pub mod openai;
+pub mod agent_cli;
 pub mod tools;

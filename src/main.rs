@@ -73,12 +73,14 @@ struct Live {
     last_uuid: Option<String>,
     /// Block-Index der eigenen Nachricht, die gerade bearbeitet wird.
     editing: Option<usize>,
+    /// Nach einem Backend-Wechsel: beim nächsten Start den Verlauf als Kontext mitgeben.
+    handoff: bool,
 }
 
 impl Live {
     fn new(rec: SessionRecord) -> Live {
         let (tx, rx) = channel();
-        Live { rec, rx: Some(rx), tx, handle: None, running: false, perms: Default::default(), slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default(), queue: vec![], last_uuid: None, editing: None }
+        Live { rec, rx: Some(rx), tx, handle: None, running: false, perms: Default::default(), slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default(), queue: vec![], last_uuid: None, editing: None, handoff: false }
     }
     fn send_cmd(&self, c: BackendCmd) -> bool { self.handle.as_ref().is_some_and(|h| h.cmd_tx.send(c).is_ok()) }
 }
@@ -111,6 +113,8 @@ enum GitMsg {
     Title(String, String),
     /// Modellliste eines Anbieters (auch Ergebnis von „Verbindung testen“).
     ProviderModels(String, Result<Vec<String>, String>),
+    /// Status der Abo-CLIs.
+    Agents(Vec<settings_view::AgentStatus>),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -127,6 +131,8 @@ struct App {
     set_view: settings_view::SettingsState,
     /// Eingerichtete andere Anbieter (IDs).
     provider_ready: Vec<String>,
+    /// Installierte Abo-CLIs.
+    agents: Vec<BackendKind>,
     git: git_panel::GitViewState,
     /// Rechte Seitenleiste (Änderungen, Dateien) und schneller Git-Stand.
     panel: ui::side_panel::PanelState,
@@ -177,7 +183,7 @@ impl App {
         let mut app = App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
-            set_view: Default::default(), provider_ready: vec![], git: git_panel::GitViewState { repo_public: false, ..Default::default() },
+            set_view: Default::default(), provider_ready: vec![], agents: vec![], git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             panel: Default::default(), palette: Default::default(), notices: vec![], last_dark: dark_for(settings.theme, &cc.egui_ctx), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
@@ -188,6 +194,7 @@ impl App {
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
         app.check_cli();
         app.refresh_providers();
+        app.check_agents();
         app.switch_context();
         app
     }
@@ -428,6 +435,14 @@ impl App {
         let custom_url = self.settings.custom_provider_url.clone();
         let l = &mut self.live[idx];
         let mut cfg = l.rec.cfg.clone();
+        // nach einem Wechsel zu einer anderen CLI: bisherigen Verlauf als Kontext mitgeben
+        if l.handoff {
+            l.handoff = false;
+            if !cfg.backend.is_api() && !l.rec.blocks.is_empty() {
+                let prev = cfg.system_prompt_append.take().unwrap_or_default();
+                cfg.system_prompt_append = Some(format!("{prev}\n\nBisheriger Verlauf dieser Unterhaltung (bitte nahtlos fortsetzen):\n{}", transcript(&l.rec.blocks)).trim().to_string());
+            }
+        }
         if cfg.resume_id.is_none() { cfg.resume_id = l.rec.cli_session_id.clone(); }
         // API-Anbieter haben keinen eigenen Verlauf: bisherige Blöcke mitgeben (auch nach einem Anbieterwechsel)
         if cfg.backend.is_api() && cfg.seed.is_empty() { cfg.seed = backend::api::history_from_blocks(&l.rec.blocks); }
@@ -436,6 +451,10 @@ impl App {
             BackendKind::Api => {
                 let key = settings::get_api_key().ok_or("Kein API-Key gespeichert – bitte unter Einstellungen hinterlegen.")?;
                 backend::api::spawn(cfg, key, l.tx.clone(), repaint, self.rt.handle())
+            }
+            BackendKind::CodexCli | BackendKind::Antigravity => {
+                let kind = backend::agent_cli::Kind::of(&cfg.backend).unwrap_or(backend::agent_cli::Kind::Codex);
+                backend::agent_cli::spawn(kind, cfg, l.tx.clone(), repaint, self.rt.handle())
             }
             BackendKind::OpenAi { provider } => {
                 let provider = provider.clone();
@@ -545,6 +564,15 @@ impl App {
 
     /// Modellliste eines Anbieters im Hintergrund laden.
     fn fetch_provider_models(&mut self, id: String) {
+        if id == "agy" {
+            let (tx, ctx) = (self.git_tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let r = backend::agent_cli::list_models(backend::agent_cli::Kind::Antigravity).map(|v| v.into_iter().map(|(id, _)| id).collect());
+                let _ = tx.send(GitMsg::ProviderModels("agy".into(), r));
+                ctx.request_repaint();
+            });
+            return;
+        }
         self.set_view.provider_test.insert(id.clone(), None);
         let base = providers::base_url(&id, &self.settings.custom_provider_url);
         let key = providers::key(&id);
@@ -558,14 +586,13 @@ impl App {
 
     /// Modell eines anderen Anbieters wählen: Wechsel startet den Agent-Loop neu, der Verlauf geht mit.
     fn set_provider_model(&mut self, idx: usize, provider: String, model: String) {
-        let l = &mut self.live[idx];
         let nb = BackendKind::OpenAi { provider: provider.clone() };
+        let l = &mut self.live[idx];
         l.rec.cfg.model = model.clone();
         l.actual_model.clear();
         l.dirty = true;
         if l.rec.cfg.backend != nb {
-            l.rec.cfg.backend = nb;
-            self.restart(idx);
+            self.switch_backend(idx, nb);
         } else {
             l.send_cmd(BackendCmd::SetModel(model.clone()));
         }
@@ -573,12 +600,52 @@ impl App {
         self.toasts.info(&ctx, format!("{} {} · {}", crate::ui::i18n::t("Modell:", "Model:"), providers::name(&provider), input::short_model(&model)));
     }
 
+    /// Backend einer Session wechseln. Bei anderer Familie gilt die Session-ID nicht mehr: der Verlauf geht als Kontext mit.
+    fn switch_backend(&mut self, idx: usize, nb: BackendKind) {
+        let l = &mut self.live[idx];
+        if l.rec.cfg.backend == nb { return; }
+        if !l.rec.cfg.backend.same_family(&nb) {
+            l.rec.cli_session_id = None;
+            l.rec.cfg.resume_id = None;
+            l.handoff = !l.rec.blocks.is_empty();
+            l.slash.clear();
+        }
+        l.rec.cfg.backend = nb;
+        l.dirty = true;
+        self.restart(idx);
+    }
+
+    /// Codex oder Antigravity mit Modell wählen.
+    fn set_agent_model(&mut self, idx: usize, kind: BackendKind, model: String) {
+        let same = self.live[idx].rec.cfg.backend == kind;
+        { let l = &mut self.live[idx]; l.rec.cfg.model = model.clone(); l.actual_model.clear(); l.dirty = true; }
+        if same { self.live[idx].send_cmd(BackendCmd::SetModel(model.clone())); } else { self.switch_backend(idx, kind.clone()); }
+        let name = if kind == BackendKind::CodexCli { "Codex" } else { "Antigravity" };
+        let m = if model == "default" { crate::ui::i18n::t("Standard", "Default").to_string() } else { model };
+        let ctx = self.ctx.clone();
+        self.toasts.info(&ctx, format!("{} {name} · {m}", crate::ui::i18n::t("Modell:", "Model:")));
+    }
+
+    /// Status von Codex und Antigravity im Hintergrund prüfen (Version, Anmeldung, Kontingent).
+    fn check_agents(&mut self) {
+        let (tx, ctx) = (self.git_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            use backend::agent_cli::{self as ac, Kind};
+            let list = [Kind::Codex, Kind::Antigravity].into_iter().map(|k| {
+                let version = ac::version(k);
+                let ok = version.is_ok();
+                settings_view::AgentStatus { kind: k, version, login: if ok { ac::login_status(k) } else { None }, usage: if ok { ac::usage_text(k) } else { None } }
+            }).collect();
+            let _ = tx.send(GitMsg::Agents(list));
+            ctx.request_repaint();
+        });
+    }
+
     fn set_model(&mut self, idx: usize, m: String) {
         // zurück von einem anderen Anbieter zu Claude: Standard-Verbindung, Verlauf geht als Kontext mit
-        if matches!(self.live[idx].rec.cfg.backend, BackendKind::OpenAi { .. }) {
+        if !matches!(self.live[idx].rec.cfg.backend, BackendKind::Cli | BackendKind::Api) {
             let b = if self.settings.default_backend == BackendKind::Api { BackendKind::Api } else { BackendKind::Cli };
-            self.live[idx].rec.cfg.backend = b;
-            self.restart(idx);
+            self.switch_backend(idx, b);
         }
         let l = &mut self.live[idx];
         l.rec.cfg.model = m.clone();
@@ -1100,6 +1167,11 @@ impl App {
                 }
                 GitMsg::PanelDiff(f, d) => self.panel.diff = Some((f, d)),
                 GitMsg::CliVersion(r) => self.set_view.cli_version = Some(r),
+                GitMsg::Agents(list) => {
+                    self.agents = list.iter().filter(|a| a.version.is_ok()).map(|a| match a.kind { backend::agent_cli::Kind::Codex => BackendKind::CodexCli, backend::agent_cli::Kind::Antigravity => BackendKind::Antigravity }).collect();
+                    if self.agents.contains(&BackendKind::Antigravity) && !self.settings.provider_models.contains_key("agy") { self.fetch_provider_models("agy".into()); }
+                    self.set_view.agents = Some(list);
+                }
                 GitMsg::ProviderModels(id, r) => {
                     match &r {
                         Ok(v) => { self.settings.provider_models.insert(id.clone(), v.clone()); self.settings_dirty = true; }
@@ -1357,7 +1429,7 @@ impl eframe::App for App {
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
                         let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks), editing: l.editing.is_some(),
                             git: self.quick.as_ref().filter(|q| q.cwd == l.rec.cfg.cwd && self.quick_repo).map(|q| (q.branch.as_deref().unwrap_or("HEAD"), q.files.len())),
-                            providers: &self.provider_ready, provider_models: &self.settings.provider_models };
+                            providers: &self.provider_ready, provider_models: &self.settings.provider_models, agents: &self.agents };
                         // same column as the chat (centered, max 780) instead of the full width
                         let avail = ui.available_width();
                         let w = (avail - 40.0).clamp(200.0, 780.0).round();
@@ -1452,6 +1524,7 @@ impl eframe::App for App {
                 input::InputAction::Stop => self.stop(idx),
                 input::InputAction::SetModel(m) => self.set_model(idx, m),
                 input::InputAction::SetProviderModel(pv, m) => self.set_provider_model(idx, pv, m),
+                input::InputAction::SetAgentModel(k, m) => self.set_agent_model(idx, k, m),
                 input::InputAction::LoadProviderModels(pv) => self.fetch_provider_models(pv),
                 input::InputAction::OpenProviders => { self.side.view = sidebar::View::Settings; }
                 input::InputAction::SetEffort(e) => self.set_effort(idx, e),
@@ -1486,6 +1559,11 @@ impl eframe::App for App {
                 }
                 settings_view::SettingsAction::DeleteProviderKey(id) => { providers::delete_key(&id); self.settings.provider_models.remove(&id); self.set_view.provider_test.remove(&id); self.refresh_providers(); self.settings_dirty = true; }
                 settings_view::SettingsAction::TestProvider(id) => self.fetch_provider_models(id),
+                settings_view::SettingsAction::CheckAgents => self.check_agents(),
+                settings_view::SettingsAction::LoginAgent(k) => {
+                    if let Err(e) = backend::agent_cli::open_login(k) { self.toasts.error(ui.ctx(), e); }
+                    else { self.toasts.info(ui.ctx(), t("Anmeldung im Konsolenfenster abschließen, dann „Status prüfen“.", "Finish signing in in the console window, then click Check status.")); }
+                }
                 settings_view::SettingsAction::Changed => {
                     crate::ui::i18n::set_english(self.settings.language == settings::Language::En);
                     theme::apply(ui.ctx(), self.is_dark(), self.settings.font_size);
@@ -1694,3 +1772,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 029 - Tabs: offene Sessions als Tabs, Wechsel passt Modus und Projekt an, Schliessen speichert und beendet den Prozess, Strg+Tab und Strg+W
 // change 030 - Andere Anbieter: OpenAI-kompatible Sessions starten, Verlauf als seed beim Start und beim Bearbeiten
 // change 031 - Anbieter in der Oberflaeche: Modelle laden, Modell eines Anbieters waehlen und zurueck zu Claude, Keys speichern und testen
+// change 032 - Codex und Antigravity als Backend: Start, Wechsel mit Verlaufsuebergabe, Modellwahl, Status und Anmeldung

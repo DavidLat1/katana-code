@@ -15,11 +15,22 @@ pub enum BackendKind {
     Api,
     /// OpenAI-kompatibler Anbieter (OpenRouter, OpenAI, Groq, Gemini, Ollama …) mit demselben Agent-Loop.
     OpenAi { provider: String },
+    /// OpenAI Codex CLI (Anmeldung mit ChatGPT).
+    CodexCli,
+    /// Google Antigravity CLI `agy` (Anmeldung mit Google).
+    Antigravity,
 }
 
 impl BackendKind {
     /// Läuft der eigene Agent-Loop (API-Key-Anbieter)?
     pub fn is_api(&self) -> bool { matches!(self, BackendKind::Api | BackendKind::OpenAi { .. }) }
+    /// Gleiche Familie = Session-ID der CLI bleibt gültig.
+    pub fn same_family(&self, o: &BackendKind) -> bool {
+        match (self, o) {
+            (BackendKind::Cli, BackendKind::Cli) | (BackendKind::CodexCli, BackendKind::CodexCli) | (BackendKind::Antigravity, BackendKind::Antigravity) => true,
+            (a, b) => a.is_api() && b.is_api(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -256,3 +267,4 @@ pub struct SessionRecord {
 // change 003 - resume_at fuer Bearbeiten ab einer Nachricht, MessageUuid-Event, turn_uuids im SessionRecord
 // change 004 - Turn-Statistik im SessionRecord, unbenutzten Typ entfernt
 // change 005 - BackendKind::OpenAi fuer andere Anbieter, seed-Verlauf fuer Anbieterwechsel
+// change 006 - BackendKind CodexCli und Antigravity, same_family fuer den Anbieterwechsel

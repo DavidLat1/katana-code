@@ -24,6 +24,17 @@ pub struct SettingsState {
     pub provider_test: std::collections::HashMap<String, Option<Result<usize, String>>>,
     /// Herkunft der Keys (zwischengespeichert; leeren, um neu zu lesen).
     pub provider_src: std::collections::HashMap<String, crate::providers::KeySource>,
+    /// Status der Abo-CLIs (Codex, Antigravity): Version, Anmeldung, Kontingent. None = noch nicht geprüft.
+    pub agents: Option<Vec<AgentStatus>>,
+    agents_requested: bool,
+}
+
+#[derive(Clone)]
+pub struct AgentStatus {
+    pub kind: crate::backend::agent_cli::Kind,
+    pub version: Result<String, String>,
+    pub login: Option<Result<String, String>>,
+    pub usage: Option<String>,
 }
 
 pub enum SettingsAction {
@@ -39,6 +50,8 @@ pub enum SettingsAction {
     EditGlobalMemory,
     RestoreHidden,
     WipeSessions,
+    CheckAgents,
+    LoginAgent(crate::backend::agent_cli::Kind),
     SaveProviderKey(String, String),
     DeleteProviderKey(String),
     TestProvider(String),
@@ -110,6 +123,8 @@ pub fn backend_label(b: &BackendKind) -> &'static str {
         BackendKind::Cli => t("Claude Abo (CLI)", "Claude plan (CLI)"),
         BackendKind::Api => t("API-Key", "API key"),
         BackendKind::OpenAi { provider } => crate::providers::get(provider).filter(|p| p.id != crate::providers::CUSTOM).map_or(t("Eigener Anbieter", "Custom provider"), |p| p.name),
+        BackendKind::CodexCli => t("ChatGPT Abo (Codex)", "ChatGPT plan (Codex)"),
+        BackendKind::Antigravity => t("Google Abo (Antigravity)", "Google plan (Antigravity)"),
     }
 }
 
@@ -270,7 +285,55 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 ui.label(RichText::new(t(
                     "Andere Modelle per API-Key oder lokal. Werkzeuge und Modi funktionieren wie bei Claude. Code und Dateien gehen an den jeweiligen Anbieter – nur Ollama und LM Studio bleiben auf diesem PC. Keys liegen im Windows-Schlüsselbund.",
                     "Other models via API key or locally. Tools and modes work as with Claude. Code and files go to that provider – only Ollama and LM Studio stay on this PC. Keys are kept in the Windows credential store.")).size(12.0).color(p.dim));
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                // Abo-Anmeldung über die offizielle CLI des Anbieters
+                ui.label(RichText::new(t("Mit Abo anmelden (über die offizielle CLI)", "Sign in with a plan (via the official CLI)")).size(12.5).strong());
+                if !st.agents_requested { st.agents_requested = true; a.push(SettingsAction::CheckAgents); }
+                match &st.agents {
+                    None => { ui.horizontal(|ui| { ui.spinner(); ui.label(t("prüfe …", "checking …")); }); }
+                    Some(list) => for ag in list.clone() {
+                        use crate::backend::agent_cli::Kind;
+                        let title = match ag.kind { Kind::Codex => t("ChatGPT · Codex CLI", "ChatGPT · Codex CLI"), Kind::Antigravity => t("Google · Antigravity", "Google · Antigravity") };
+                        ui.horizontal(|ui| {
+                            let ok = ag.version.is_ok() && ag.login.as_ref().is_some_and(|l| l.is_ok());
+                            ui.label(RichText::new(if ok { "●" } else { "○" }).color(if ok { p.green } else { p.dim }));
+                            ui.label(RichText::new(title).color(p.text));
+                            match &ag.version {
+                                Ok(v) => { ui.label(RichText::new(v).size(11.5).color(p.dim)); }
+                                Err(_) => { ui.label(RichText::new(t("nicht installiert", "not installed")).size(11.5).color(p.dim)); }
+                            }
+                        });
+                        ui.indent(("agent", ag.kind.program_name()), |ui| {
+                            match &ag.version {
+                                Err(_) => {
+                                    let cmd = ag.kind.install_cmd();
+                                    ui.horizontal(|ui| {
+                                        if cmd.starts_with("http") { ui.hyperlink_to(t("Herunterladen", "Download"), cmd); }
+                                        else {
+                                            ui.label(RichText::new(cmd).monospace().size(11.5));
+                                            if ui.small_button(t("Kopieren", "Copy")).clicked() { ui.ctx().copy_text(cmd.to_string()); }
+                                        }
+                                    });
+                                }
+                                Ok(_) => {
+                                    if let Some(l) = &ag.login {
+                                        let (txt, col) = match l { Ok(s) => (s.clone(), p.green), Err(s) => (s.clone(), p.red) };
+                                        ui.label(RichText::new(txt.lines().next().unwrap_or("").to_string()).size(11.5).color(col));
+                                    }
+                                    if let Some(u) = &ag.usage { ui.label(RichText::new(u).size(11.5).color(p.dim)); }
+                                    ui.horizontal(|ui| {
+                                        if ui.button(t("Anmelden …", "Sign in …")).on_hover_text(t("Öffnet die Anmeldung der CLI in einem Konsolenfenster", "Opens the CLI sign-in in a console window")).clicked() { a.push(SettingsAction::LoginAgent(ag.kind)); }
+                                        if ui.button(t("Status prüfen", "Check status")).clicked() { st.agents = None; a.push(SettingsAction::CheckAgents); }
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    },
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new(t("Per API-Key oder lokal", "Via API key or local")).size(12.5).strong());
+                ui.add_space(4.0);
                 for pv in providers::ALL {
                     let id = pv.id.to_string();
                     let src = *st.provider_src.entry(id.clone()).or_insert_with(|| providers::key_source(pv.id));
@@ -406,3 +469,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 008 - Schalter fuer automatische Titel
 // change 009 - Tastenkuerzel frei belegbar: Aufnahme per Klick, Konflikte rot, einzeln oder alle zuruecksetzen
 // change 010 - Einstellungsseite Anbieter: Status, Key speichern oder entfernen, eigene URL, Verbindung testen, Link zum Key
+// change 011 - Abo-Anmeldung fuer Codex und Antigravity: Version, Anmeldestatus, Kontingent, Anmelden-Knopf
