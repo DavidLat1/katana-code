@@ -184,18 +184,51 @@ fn thinking_param(model: &str) -> Option<Value> {
 struct Ctx {
     client: reqwest::Client,
     api_key: String,
-    model: String,
-    cfg: SessionConfig,
+    /// Modell und Modus sind zur Laufzeit wechselbar (ohne den Verlauf zu verlieren).
+    model: Mutex<String>,
+    cfg: Mutex<SessionConfig>,
     ui_tx: EventTx,
     repaint: RepaintFn,
-    perms: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-    tool_defs: Vec<Value>,
-    system: String,
-    tctx: ToolCtx,
+    perms: Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>,
+    /// Tool je offener Rueckfrage (fuer "nicht mehr fragen").
+    perm_tools: Mutex<HashMap<String, String>>,
+    /// Tools, die fuer diese Session ohne Rueckfrage erlaubt wurden.
+    session_allow: Mutex<std::collections::HashSet<String>>,
+    tctx: Mutex<ToolCtx>,
 }
 
 impl Ctx {
     fn send(&self, ev: UiEvent) { let _ = self.ui_tx.send(ev); (self.repaint)(); }
+    fn model(&self) -> String { self.model.lock().unwrap().clone() }
+    fn mode(&self) -> PermissionMode { self.cfg.lock().unwrap().permission_mode.clone() }
+    fn set_mode(&self, m: PermissionMode) {
+        self.cfg.lock().unwrap().permission_mode = m.clone();
+        self.tctx.lock().unwrap().restrict = m != PermissionMode::BypassPermissions;
+    }
+}
+
+/// Header `anthropic-ratelimit-*` -> RateLimitInfo (Anfragen und Tokens).
+pub fn rate_limits_from_headers(h: &reqwest::header::HeaderMap) -> Vec<RateLimitInfo> {
+    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(String::from);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut out = vec![];
+    for (kind, key) in [("api_requests", "requests"), ("api_tokens", "tokens")] {
+        let lim = get(&format!("anthropic-ratelimit-{key}-limit")).and_then(|v| v.parse::<f64>().ok());
+        let rem = get(&format!("anthropic-ratelimit-{key}-remaining")).and_then(|v| v.parse::<f64>().ok());
+        if let (Some(l), Some(r)) = (lim, rem) {
+            if l <= 0.0 { continue; }
+            let util = (1.0 - r / l).clamp(0.0, 1.0) as f32;
+            out.push(RateLimitInfo {
+                kind: kind.into(),
+                status: if r <= 0.0 { "rejected".into() } else if util >= 0.8 { "allowed_warning".into() } else { "allowed".into() },
+                utilization: Some(util),
+                resets_at: get(&format!("anthropic-ratelimit-{key}-reset")).and_then(|v| crate::store::sessions::parse_iso(&v)),
+                using_overage: false,
+                seen_at: now,
+            });
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -224,12 +257,12 @@ pub fn spawn(cfg: SessionConfig, api_key: String, ui_tx: EventTx, repaint: Repai
         .build()
         .expect("reqwest client");
     let ctx = Arc::new(Ctx {
-        client, api_key, model,
-        tool_defs: tools::definitions(&cfg.permission_mode),
-        system: build_system(&cfg),
-        tctx: ToolCtx { cwd: cfg.cwd.clone(), restrict: cfg.permission_mode != PermissionMode::BypassPermissions },
-        cfg, ui_tx, repaint,
+        client, api_key, model: Mutex::new(model),
+        tctx: Mutex::new(ToolCtx { cwd: cfg.cwd.clone(), restrict: cfg.permission_mode != PermissionMode::BypassPermissions }),
+        cfg: Mutex::new(cfg), ui_tx, repaint,
         perms: Mutex::new(HashMap::new()),
+        perm_tools: Mutex::new(HashMap::new()),
+        session_allow: Mutex::new(Default::default()),
     });
     rt.spawn(main_loop(ctx, cmd_rx));
     BackendHandle { cmd_tx }
@@ -240,24 +273,22 @@ enum Outcome { Done(Result<(), String>), Interrupted, Shutdown }
 async fn main_loop(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<BackendCmd>) {
     ctx.send(UiEvent::SessionInit {
         session_id: uuid::Uuid::new_v4().to_string(),
-        model: ctx.model.clone(),
-        tools: tools::tool_names(&ctx.cfg.permission_mode),
+        model: ctx.model(),
+        tools: tools::tool_names(&ctx.mode()),
         slash_commands: vec![],
     });
     let mut history: Vec<Value> = vec![];
-    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut queue: VecDeque<Value> = VecDeque::new();
     'outer: loop {
-        let text = match queue.pop_front() {
+        let content = match queue.pop_front() {
             Some(t) => t,
             None => match rx.recv().await {
-                Some(BackendCmd::UserMessage(t)) => t,
-                Some(BackendCmd::PermissionAnswer { id, allow }) => { answer(&ctx, &id, allow); continue; }
-                Some(BackendCmd::Interrupt) => continue,
                 Some(BackendCmd::Shutdown) | None => break,
+                Some(c) => match handle_cmd(&ctx, c) { Some(t) => t, None => continue },
             },
         };
         let base = history.len();
-        history.push(json!({"role":"user","content":text}));
+        history.push(json!({"role":"user","content":content}));
         let started = Instant::now();
         let mut stats = Stats::default();
         let outcome = {
@@ -267,10 +298,9 @@ async fn main_loop(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<BackendCmd>) {
                 tokio::select! {
                     res = &mut turn => break Outcome::Done(res),
                     c = rx.recv() => match c {
-                        Some(BackendCmd::PermissionAnswer { id, allow }) => answer(&ctx, &id, allow),
                         Some(BackendCmd::Interrupt) => break Outcome::Interrupted,
-                        Some(BackendCmd::UserMessage(t)) => queue.push_back(t),
                         Some(BackendCmd::Shutdown) | None => break Outcome::Shutdown,
+                        Some(c) => if let Some(t) = handle_cmd(&ctx, c) { queue.push_back(t) },
                     },
                 }
             }
@@ -295,8 +325,36 @@ async fn main_loop(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<BackendCmd>) {
     ctx.send(UiEvent::Closed);
 }
 
-fn answer(ctx: &Ctx, id: &str, allow: bool) {
-    if let Some(tx) = ctx.perms.lock().unwrap().remove(id) { let _ = tx.send(allow); }
+fn answer(ctx: &Ctx, id: &str, allow: bool, msg: Option<String>) {
+    ctx.perm_tools.lock().unwrap().remove(id);
+    if let Some(tx) = ctx.perms.lock().unwrap().remove(id) { let _ = tx.send((allow, msg)); }
+}
+
+/// Befehle, die keinen Turn starten, sofort ausfuehren. Gibt den Inhalt einer User-Nachricht zurueck.
+fn handle_cmd(ctx: &Ctx, c: BackendCmd) -> Option<Value> {
+    match c {
+        BackendCmd::UserMessage(t) => return Some(json!(t)),
+        BackendCmd::UserMessageWithImages { text, images } => {
+            let mut v: Vec<Value> = images.iter().map(|(m, d)| json!({"type":"image","source":{"type":"base64","media_type":m,"data":d}})).collect();
+            if !text.is_empty() { v.push(json!({"type":"text","text":text})); }
+            return Some(Value::Array(v));
+        }
+        BackendCmd::PermissionAnswer { id, allow } => answer(ctx, &id, allow, None),
+        BackendCmd::PermissionReplyCmd(r) => {
+            if r.allow && r.remember {
+                if let Some(tool) = ctx.perm_tools.lock().unwrap().get(&r.id).cloned() { ctx.session_allow.lock().unwrap().insert(tool); }
+            }
+            answer(ctx, &r.id, r.allow, r.message)
+        }
+        BackendCmd::SetModel(m) => {
+            let r = resolve_model(&m);
+            *ctx.model.lock().unwrap() = r.clone();
+            ctx.send(UiEvent::ModelChanged(r));
+        }
+        BackendCmd::SetPermissionMode(m) => { ctx.set_mode(m.clone()); ctx.send(UiEvent::ModeChanged(m)); }
+        BackendCmd::SetThinking(_) | BackendCmd::QueryUsage | BackendCmd::Interrupt | BackendCmd::Shutdown => {}
+    }
+    None
 }
 
 async fn run_turn(ctx: &Ctx, history: &mut Vec<Value>, stats: &mut Stats) -> Result<(), String> {
@@ -306,7 +364,8 @@ async fn run_turn(ctx: &Ctx, history: &mut Vec<Value>, stats: &mut Stats) -> Res
         stats.usage.output += acc.usage.output;
         stats.usage.cache_read += acc.usage.cache_read;
         stats.usage.cache_write += acc.usage.cache_write;
-        stats.cost += cost_usd(&ctx.model, &acc.usage);
+        stats.cost += cost_usd(&ctx.model(), &acc.usage);
+        ctx.send(UiEvent::Context(acc.usage.input + acc.usage.cache_read + acc.usage.cache_write));
         let stop = acc.stop_reason.clone().unwrap_or_default();
         let mut content = acc.into_content();
         match stop.as_str() {
@@ -345,21 +404,26 @@ async fn run_turn(ctx: &Ctx, history: &mut Vec<Value>, stats: &mut Stats) -> Res
 
 async fn run_tool(ctx: &Ctx, id: &str, name: &str, input: &Value) -> (String, bool) {
     // im Plan-Modus sind schreibende Tools nicht angeboten; Sicherheitsnetz auch gegen halluzinierte Namen
-    let allowed_def = ctx.tool_defs.iter().any(|d| d["name"] == name);
-    if !allowed_def { return (format!("Tool {name} ist in diesem Modus nicht verfuegbar."), true); }
-    match tools::decision(name, &ctx.cfg.permission_mode) {
-        Decision::Deny => return ("Im Plan-Modus nicht erlaubt.".into(), true),
+    let mode = ctx.mode();
+    let allowed_def = tools::definitions(&mode).iter().any(|d| d["name"] == name);
+    if !allowed_def { return (format!("Tool {name} is not available in this mode."), true); }
+    let pre_allowed = ctx.session_allow.lock().unwrap().contains(name);
+    match if pre_allowed { Decision::Allow } else { tools::decision(name, &mode) } {
+        Decision::Deny => return ("Not allowed in the current permission mode.".into(), true),
         Decision::Ask => {
             let (tx, rx) = oneshot::channel();
             ctx.perms.lock().unwrap().insert(id.to_string(), tx);
+            ctx.perm_tools.lock().unwrap().insert(id.to_string(), name.to_string());
             ctx.send(UiEvent::PermissionRequest { id: id.to_string(), tool: name.to_string(), input: input.clone() });
-            if !rx.await.unwrap_or(false) {
-                return ("Der Benutzer hat die Ausfuehrung abgelehnt.".into(), true);
+            let (ok, msg) = rx.await.unwrap_or((false, None));
+            if !ok {
+                return (match msg { Some(m) if !m.trim().is_empty() => format!("The user denied this action and said: {m}"), _ => "The user denied this action.".into() }, true);
             }
         }
         Decision::Allow => {}
     }
-    let out = tools::execute(name, input, &ctx.tctx).await;
+    let tctx = ctx.tctx.lock().unwrap().clone();
+    let out = tools::execute(name, input, &tctx).await;
     (out.content, out.is_error)
 }
 
@@ -377,15 +441,17 @@ fn with_cache_marker(history: &[Value]) -> Vec<Value> {
 }
 
 async fn stream_request(ctx: &Ctx, history: &[Value]) -> Result<StreamAcc, String> {
+    let model = ctx.model();
+    let (system, defs) = { let c = ctx.cfg.lock().unwrap(); (build_system(&c), tools::definitions(&c.permission_mode)) };
     let mut body = json!({
-        "model": ctx.model,
+        "model": model,
         "max_tokens": MAX_TOKENS,
         "stream": true,
-        "system": [{"type":"text","text":ctx.system,"cache_control":{"type":"ephemeral"}}],
-        "tools": ctx.tool_defs,
+        "system": [{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}],
+        "tools": defs,
         "messages": with_cache_marker(history),
     });
-    if let Some(t) = thinking_param(&ctx.model) { body["thinking"] = t; }
+    if let Some(t) = thinking_param(&model) { body["thinking"] = t; }
 
     let mut attempt = 0u32;
     let resp = loop {
@@ -396,14 +462,22 @@ async fn stream_request(ctx: &Ctx, history: &[Value]) -> Result<StreamAcc, Strin
             .send().await;
         let retry_after;
         match sent {
-            Ok(r) if r.status().is_success() => break r,
+            Ok(r) if r.status().is_success() => {
+                for l in rate_limits_from_headers(r.headers()) { ctx.send(UiEvent::RateLimit(l)); }
+                break r;
+            }
             Ok(r) => {
                 let status = r.status();
+                for l in rate_limits_from_headers(r.headers()) { ctx.send(UiEvent::RateLimit(l)); }
                 retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
                 let text = r.text().await.unwrap_or_default();
                 let msg = serde_json::from_str::<Value>(&text).ok()
                     .and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
                 let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529);
+                if retryable && attempt < MAX_RETRIES {
+                    let d = retry_after.unwrap_or_else(|| (1u64 << attempt).min(30)).min(60);
+                    ctx.send(UiEvent::Retrying { attempt: attempt + 1, delay_ms: d * 1000, error: format!("{} {msg}", status.as_u16()) });
+                }
                 if !retryable || attempt >= MAX_RETRIES {
                     let hint = if status.as_u16() == 401 { " (API-Key pruefen)" } else { "" };
                     return Err(format!("API-Fehler {}{hint}: {msg}", status.as_u16()));
@@ -507,3 +581,4 @@ mod tests {
 }
 
 // change 001 - API-Agent-Loop mit SSE-Streaming, Tool-Schleife, Prompt-Caching, Kosten, Retry, Interrupt und Permission-Flow
+// change 002 - Modell und Modus zur Laufzeit wechselbar ohne Verlust des Verlaufs, Rate-Limit-Header, Kontext-Event, Retry-Hinweis, Bilder, Ablehnen mit Begruendung, Fuer-Session-erlauben

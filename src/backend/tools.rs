@@ -37,6 +37,13 @@ pub fn decision(tool: &str, mode: &PermissionMode) -> Decision {
             "Write" | "Edit" => Decision::Allow,
             _ => Decision::Ask,
         },
+        // Auto: Edits im Projekt und Web-Abrufe ohne Rueckfrage, Shell-Befehle weiter mit Rueckfrage
+        PermissionMode::Auto => match tool {
+            "Write" | "Edit" | "WebFetch" => Decision::Allow,
+            _ => Decision::Ask,
+        },
+        // dontAsk: alles, was nicht ohnehin erlaubt ist, wird ohne Rueckfrage abgelehnt
+        PermissionMode::DontAsk => Decision::Deny,
         PermissionMode::Default => Decision::Ask,
     }
 }
@@ -535,9 +542,13 @@ mod tests {
         assert_eq!(decision("Edit", &PermissionMode::Plan), Decision::Deny);
         assert_eq!(decision("Read", &PermissionMode::Plan), Decision::Allow);
         assert_eq!(decision("Bash", &PermissionMode::BypassPermissions), Decision::Allow);
+        assert_eq!(decision("Edit", &PermissionMode::Auto), Decision::Allow);
+        assert_eq!(decision("Bash", &PermissionMode::Auto), Decision::Ask);
+        assert_eq!(decision("Bash", &PermissionMode::DontAsk), Decision::Deny);
     }
 }
 
 // change 001 - Tools Bash Read Write Edit Glob Grep WebFetch TodoWrite mit Permission-Entscheidung und Pfad-Begrenzung
 // change 002 - Security: Zugangsdaten-Pfade (Claude Login, SSH, gh, App-Daten) fuer alle Tools gesperrt - auch Glob und Grep
 // change 003 - echte ~/.claude/.credentials.json immer sperren, auch wenn KATANA_CLAUDE_DIR umgebogen ist
+// change 004 - Modi Auto und DontAsk fuer das API-Backend

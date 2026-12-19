@@ -16,7 +16,92 @@ pub enum BackendKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub enum PermissionMode { Default, AcceptEdits, Plan, BypassPermissions }
+pub enum PermissionMode { Default, AcceptEdits, Plan, BypassPermissions, Auto, DontAsk }
+
+impl PermissionMode {
+    /// Wert fuer die Claude CLI (`--permission-mode`, `set_permission_mode`).
+    pub fn cli_str(&self) -> &'static str {
+        match self {
+            PermissionMode::Default => "default",
+            PermissionMode::AcceptEdits => "acceptEdits",
+            PermissionMode::Plan => "plan",
+            PermissionMode::BypassPermissions => "bypassPermissions",
+            PermissionMode::Auto => "auto",
+            PermissionMode::DontAsk => "dontAsk",
+        }
+    }
+    pub fn from_cli(s: &str) -> Option<PermissionMode> {
+        Some(match s {
+            "default" => PermissionMode::Default,
+            "acceptEdits" => PermissionMode::AcceptEdits,
+            "plan" => PermissionMode::Plan,
+            "bypassPermissions" => PermissionMode::BypassPermissions,
+            "auto" => PermissionMode::Auto,
+            "dontAsk" => PermissionMode::DontAsk,
+            _ => return None,
+        })
+    }
+    /// Shift+Tab-Rotation wie in der CLI: Manual -> Accept edits -> Plan -> Auto -> Manual.
+    pub fn next(&self) -> PermissionMode {
+        match self {
+            PermissionMode::Default => PermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits => PermissionMode::Plan,
+            PermissionMode::Plan => PermissionMode::Auto,
+            _ => PermissionMode::Default,
+        }
+    }
+}
+
+/// Ein Nutzungslimit des Abos (aus `rate_limit_event` oder `get_usage`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct RateLimitInfo {
+    /// `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, ... (neue Werte moeglich).
+    pub kind: String,
+    /// `allowed`, `allowed_warning`, `rejected` (leer = unbekannt).
+    #[serde(default)]
+    pub status: String,
+    /// Auslastung 0..1.
+    pub utilization: Option<f32>,
+    /// Reset-Zeitpunkt (Unix-Sekunden).
+    pub resets_at: Option<u64>,
+    #[serde(default)]
+    pub using_overage: bool,
+    /// Wann dieser Stand empfangen wurde (Unix-Sekunden).
+    #[serde(default)]
+    pub seen_at: u64,
+}
+
+/// Ein Modell, wie es die CLI per `initialize` meldet.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ModelInfo {
+    pub value: String,
+    pub display_name: String,
+    pub description: String,
+    #[serde(default)]
+    pub resolved: String,
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    /// Nur in der erweiterten Liste ("Weitere Modelle").
+    #[serde(default)]
+    pub overflow: bool,
+}
+
+/// Slash-Befehl der CLI mit Beschreibung (aus `initialize`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct CommandInfo { pub name: String, pub description: String, pub argument_hint: String }
+
+/// Erweiterte Antwort auf eine Berechtigungsanfrage.
+#[derive(Clone, Debug, Default)]
+pub struct PermissionReply {
+    pub id: String,
+    pub allow: bool,
+    /// Begruendung fuer Claude beim Ablehnen (bzw. Feedback).
+    pub message: Option<String>,
+    /// Geaenderter Tool-Input (z.B. Antworten fuer AskUserQuestion).
+    pub updated_input: Option<serde_json::Value>,
+    /// Fuer diese Session nicht mehr fragen (nutzt die permission_suggestions der CLI).
+    pub remember: bool,
+}
 
 /// Konfiguration einer Session.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,6 +115,21 @@ pub struct SessionConfig {
     /// Chat mode: general conversation outside a project (read-only, no edits).
     #[serde(default)]
     pub chat_only: bool,
+    /// Denkaufwand (`low`, `medium`, `high`, `xhigh`, `max`; None = Standard).
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Gesperrte Tools (CLI `--disallowedTools`), z.B. im Chat-Modus die Schreib-Tools.
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
+    /// Zusaetzliche Ordner (CLI `--add-dir`).
+    #[serde(default)]
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+impl SessionConfig {
+    pub fn new(backend: BackendKind, model: String, cwd: PathBuf, permission_mode: PermissionMode) -> Self {
+        SessionConfig { backend, model, cwd, permission_mode, system_prompt_append: None, resume_id: None, chat_only: false, effort: None, disallowed_tools: vec![], extra_dirs: vec![] }
+    }
 }
 
 /// Ereignisse Backend -> UI (ueber std mpsc, UI pollt pro Frame, ruft ctx.request_repaint()).
@@ -47,6 +147,24 @@ pub enum UiEvent {
     Error(String),
     /// Prozess/Stream beendet.
     Closed,
+    /// Nutzungslimit des Abos (rate_limit_event / get_usage).
+    RateLimit(RateLimitInfo),
+    /// Verfuegbare Modelle und Befehle (CLI `initialize`).
+    Capabilities { models: Vec<ModelInfo>, commands: Vec<CommandInfo>, subscription: Option<String> },
+    /// Die CLI hat den Modus gewechselt (z.B. nach Bestaetigen eines Plans) oder einen Wechsel bestaetigt.
+    ModeChanged(PermissionMode),
+    /// Modellwechsel bestaetigt (aufgeloester Modellname).
+    ModelChanged(String),
+    /// Ein Control-Request wurde abgelehnt (Subtype) -> UI faellt auf Neustart zwischen Turns zurueck.
+    ControlFailed { subtype: String, error: String },
+    /// Aktuelle Kontextgroesse (Eingabe-Tokens der letzten Modell-Anfrage).
+    Context(u64),
+    /// Tool-Aufruf eines Subagents (unter dem Task/Agent-Aufruf `parent`).
+    SubTool { parent: String, name: String, input: serde_json::Value },
+    /// Verlauf wurde zusammengefasst (`compact_boundary`).
+    Compacted { pre_tokens: u64 },
+    /// API-Retry, z.B. wartet auf Limit-Reset.
+    Retrying { attempt: u32, delay_ms: u64, error: String },
 }
 
 /// Befehle UI -> Backend.
@@ -56,6 +174,18 @@ pub enum BackendCmd {
     Interrupt,
     PermissionAnswer { id: String, allow: bool },
     Shutdown,
+    /// Modell ohne Neustart wechseln ("" = Standard).
+    SetModel(String),
+    /// Modus ohne Neustart wechseln.
+    SetPermissionMode(PermissionMode),
+    /// Denk-Budget (None = Standard).
+    SetThinking(Option<u32>),
+    /// Abo-Limits abfragen (CLI `get_usage`).
+    QueryUsage,
+    /// Erweiterte Berechtigungsantwort.
+    PermissionReplyCmd(PermissionReply),
+    /// User-Nachricht mit Bildern (base64, media_type).
+    UserMessageWithImages { text: String, images: Vec<(String, String)> },
 }
 
 /// Handle auf ein laufendes Backend (pro Session).
@@ -99,3 +229,4 @@ pub struct SessionRecord {
     pub last_context: u64,
 }
 // change 001 - SessionConfig chat_only und Token-Zaehler in SessionRecord
+// change 002 - Control-Protokoll: PermissionMode Auto und DontAsk, RateLimitInfo, ModelInfo, CommandInfo, PermissionReply, neue UiEvents und BackendCmds

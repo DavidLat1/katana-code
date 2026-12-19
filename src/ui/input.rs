@@ -155,6 +155,45 @@ fn chip(ui: &mut egui::Ui, label: &str, tip: &str) -> egui::Response {
     r.on_hover_text(tip)
 }
 
+/// Feste Modellliste, falls die CLI (noch) keine geliefert hat: (Wert, Name, Beschreibung DE, EN).
+pub const FALLBACK_MODELS: &[(&str, &str, &str, &str)] = &[
+    ("default", "Standard (empfohlen)|Default (recommended)", "Opus 5.5 · für komplexe und alltägliche Aufgaben", "Opus 5.5 · for complex work and everyday tasks"),
+    ("opus", "Opus 5.5", "Für komplexe und alltägliche Aufgaben", "For complex work and everyday tasks"),
+    ("sonnet", "Sonnet 5.5", "Effizient für einfachere Aufgaben", "Most efficient for simpler tasks"),
+    ("haiku", "Haiku 5.5", "Am schnellsten für kurze Antworten", "Fastest for quick answers"),
+    ("fable", "Fable 5.2", "Für die schwierigsten Aufgaben", "For your toughest challenges"),
+];
+
+pub const EFFORTS: &[(&str, &str, &str)] = &[
+    ("low", "Niedrig", "Low"), ("medium", "Mittel", "Medium"), ("high", "Hoch", "High"), ("xhigh", "Sehr hoch", "Extra high"), ("max", "Maximal", "Max"),
+];
+
+pub fn effort_label(e: Option<&str>) -> &'static str {
+    match e.and_then(|e| EFFORTS.iter().find(|x| x.0 == e)) { Some(x) => t(x.1, x.2), None => t("Standard", "Default") }
+}
+
+/// Modelle für das Menü: (Wert, Anzeigename, Beschreibung, weitere) – aus der CLI oder Fallback.
+pub fn model_entries(cache: &[crate::core::ModelInfo]) -> Vec<(String, String, String, bool)> {
+    if cache.is_empty() {
+        return FALLBACK_MODELS.iter().map(|(v, n, de, en)| {
+            let name = n.split_once('|').map(|(d, e)| t(d, e)).unwrap_or(n).to_string();
+            (v.to_string(), name, t(de, en).to_string(), false)
+        }).collect();
+    }
+    cache.iter().map(|m| {
+        let name = if m.value == "default" { t("Standard (empfohlen)", "Default (recommended)").to_string() } else { m.display_name.clone() };
+        (m.value.clone(), name, m.description.clone(), m.overflow)
+    }).collect()
+}
+
+/// Anzeigename eines Modellwerts (Alias, feste ID oder "default").
+pub fn model_display(m: &str, cache: &[crate::core::ModelInfo]) -> String {
+    if m.is_empty() || m == "default" { return t("Standard", "Default").to_string(); }
+    if let Some(x) = cache.iter().find(|x| x.value == m || x.resolved == m) { return x.display_name.clone(); }
+    if let Some(x) = FALLBACK_MODELS.iter().find(|x| x.0 == m) { return x.1.split('|').next().unwrap_or(x.1).to_string(); }
+    model_label(m)
+}
+
 pub fn model_label(m: &str) -> String {
     let base = m.trim_start_matches("claude-");
     let mut parts = base.split('-');

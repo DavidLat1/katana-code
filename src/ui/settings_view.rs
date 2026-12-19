@@ -48,12 +48,41 @@ fn row(ui: &mut egui::Ui, label: &str, hint: &str, control: impl FnOnce(&mut egu
 
 pub fn perm_label(m: &PermissionMode) -> &'static str {
     match m {
-        PermissionMode::Default => t("Fragen", "Ask"),
-        PermissionMode::AcceptEdits => t("Edits automatisch", "Auto-accept edits"),
-        PermissionMode::Plan => t("Plan (nur lesen)", "Plan (read-only)"),
-        PermissionMode::BypassPermissions => t("Autonom", "Autonomous"),
+        PermissionMode::Default => t("Manuell", "Manual"),
+        PermissionMode::AcceptEdits => t("Edits automatisch", "Accept edits"),
+        PermissionMode::Plan => "Plan",
+        PermissionMode::Auto => "Auto",
+        PermissionMode::BypassPermissions => t("Ohne Rückfrage", "Bypass permissions"),
+        PermissionMode::DontAsk => t("Nicht fragen", "Don't ask"),
     }
 }
+
+/// Kurzbeschreibung je Modus (Menü).
+pub fn perm_desc(m: &PermissionMode) -> &'static str {
+    match m {
+        PermissionMode::Default => t("Fragt vor Änderungen und Befehlen, zeigt den Diff", "Asks before edits and commands, shows the diff"),
+        PermissionMode::AcceptEdits => t("Edits und einfache Dateibefehle automatisch", "Edits and simple file commands automatically"),
+        PermissionMode::Plan => t("Nur lesen und planen, nichts ändern", "Read and plan only, change nothing"),
+        PermissionMode::Auto => t("Ein Klassifikator prüft Aktionen statt Routine-Rückfragen", "A classifier reviews actions instead of routine prompts"),
+        PermissionMode::BypassPermissions => t("Alles ohne Rückfrage – nur in vertrauten Projekten", "Everything without asking – trusted projects only"),
+        PermissionMode::DontAsk => t("Lehnt alles ab, was nicht erlaubt ist", "Denies everything not pre-approved"),
+    }
+}
+
+/// Symbol vor dem Modusnamen (wie in Claude Code).
+pub fn perm_icon(m: &PermissionMode) -> &'static str {
+    match m {
+        PermissionMode::Default => "",
+        PermissionMode::AcceptEdits => "⏵⏵",
+        PermissionMode::Plan => "⏸",
+        PermissionMode::Auto => "⚡",
+        PermissionMode::BypassPermissions => "⚠",
+        PermissionMode::DontAsk => "⊘",
+    }
+}
+
+/// Modi für Menüs (dontAsk nur, wenn er schon aktiv ist).
+pub const PERM_MODES: [PermissionMode; 5] = [PermissionMode::Default, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::Auto, PermissionMode::BypassPermissions];
 
 pub fn backend_label(b: &BackendKind) -> &'static str {
     match b { BackendKind::Cli => t("Claude Abo (CLI)", "Claude plan (CLI)"), BackendKind::Api => t("API-Key", "API key") }
@@ -110,7 +139,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 ui.separator();
                 row(ui, t("Berechtigungen", "Permissions"), t("Was Claude ohne Rückfrage darf", "What Claude may do without asking"), |ui| {
                     egui::ComboBox::from_id_salt("set_perm").selected_text(perm_label(&s.default_permission_mode)).show_ui(ui, |ui| {
-                        for m in [PermissionMode::Default, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::BypassPermissions] {
+                        for m in PERM_MODES {
                             if ui.selectable_label(s.default_permission_mode == m, perm_label(&m)).clicked() { s.default_permission_mode = m; a.push(SettingsAction::Changed); }
                         }
                     });

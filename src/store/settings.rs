@@ -1,6 +1,6 @@
 //! Einstellungen + sichere API-Key-Ablage.
 //! Basisverzeichnis: env `KATANA_DATA_DIR` oder `dirs::config_dir()/KatanaCode`.
-use crate::core::{BackendKind, PermissionMode};
+use crate::core::{BackendKind, ModelInfo, PermissionMode, RateLimitInfo};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +36,14 @@ pub struct Settings {
     pub code_mode: bool,
     /// Platzhalter: Aktion -> Tastenkuerzel (z.B. "new_session" -> "Ctrl+N").
     pub hotkeys: std::collections::BTreeMap<String, String>,
+    /// Letzter bekannter Stand der Abo-Limits (damit beim Start etwas sichtbar ist).
+    pub limits_cache: Vec<RateLimitInfo>,
+    /// Zuletzt von der CLI gemeldete Modellliste.
+    pub models_cache: Vec<ModelInfo>,
+    /// Ausgeblendete Claude-CLI-Sessions (Loeschen = Ausblenden, die CLI-Datei bleibt).
+    pub hidden_sessions: Vec<String>,
+    /// Standard-Denkaufwand fuer neue Sessions (None = Standard der CLI).
+    pub default_effort: Option<String>,
 }
 
 impl Default for Settings {
@@ -58,6 +66,10 @@ impl Default for Settings {
             language: Language::De,
             code_mode: true,
             hotkeys: std::collections::BTreeMap::new(),
+            limits_cache: Vec::new(),
+            models_cache: Vec::new(),
+            hidden_sessions: Vec::new(),
+            default_effort: None,
         }
     }
 }
@@ -197,3 +209,4 @@ mod tests {
 // change 002 - Felder fuer Fensterposition, Maximiert-Status, Seitenleiste
 // change 003 - Security: kein Klartext-Fallback fuer den API-Key ausserhalb von Tests - Migration von apikey.txt in den Schluesselbund
 // change 004 - Sprache und Seitenleisten-Modus Chat oder Code
+// change 005 - Cache fuer Limits und Modelle, ausgeblendete CLI-Sessions, Standard-Denkaufwand

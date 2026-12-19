@@ -208,7 +208,7 @@ impl SessionRecord {
 fn projects_dir() -> PathBuf { claude_home().join("projects") }
 
 /// Minimaler ISO-8601-Parser ("2026-12-13T17:45:06.090Z") -> Unix-Sekunden.
-fn parse_iso(s: &str) -> Option<u64> {
+pub fn parse_iso(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     if b.len() < 19 { return None; }
     let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
@@ -376,15 +376,7 @@ pub fn import_cli(id: &str) -> anyhow::Result<SessionRecord> {
     let mut rec = SessionRecord {
         id: format!("{CLI_PREFIX}{sid}"),
         title: DEFAULT_TITLE.into(),
-        cfg: SessionConfig {
-            backend: BackendKind::Cli,
-            model: if model.is_empty() { "sonnet".into() } else { model },
-            cwd,
-            permission_mode: PermissionMode::Default,
-            system_prompt_append: None,
-            resume_id: Some(sid.to_string()),
-            chat_only: false,
-        },
+        cfg: SessionConfig { resume_id: Some(sid.to_string()), ..SessionConfig::new(BackendKind::Cli, if model.is_empty() { "sonnet".into() } else { model }, cwd, PermissionMode::Default) },
         cli_session_id: Some(sid.to_string()),
         blocks,
         created_unix: first_ts.unwrap_or(mtime),
@@ -405,7 +397,7 @@ mod tests {
         p
     }
     fn cfg(cwd: &str) -> SessionConfig {
-        SessionConfig { backend: BackendKind::Api, model: "sonnet".into(), cwd: cwd.into(), permission_mode: PermissionMode::Default, system_prompt_append: None, resume_id: None, chat_only: false }
+        SessionConfig::new(BackendKind::Api, "sonnet".into(), cwd.into(), PermissionMode::Default)
     }
 
     #[test]

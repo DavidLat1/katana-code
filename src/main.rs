@@ -54,7 +54,28 @@ struct Live {
     perm: Option<chat::PermissionView>,
     slash: Vec<String>,
     dirty: bool,
+    /// Befehle der CLI mit Beschreibung (aus `initialize`).
+    commands: Vec<CommandInfo>,
+    /// Tatsächliches Modell (aus SessionInit / set_model).
+    actual_model: String,
+    /// Modell-/Moduswechsel per Control-Request fehlgeschlagen: zwischen zwei Turns neu starten.
+    pending_restart: bool,
+    /// Hinweis während der Arbeit (z. B. API-Retry).
+    note: Option<String>,
+    /// Tool-Aufrufe von Subagents je Task-Aufruf.
+    subs: std::collections::HashMap<String, Vec<(String, serde_json::Value)>>,
 }
+
+impl Live {
+    fn new(rec: SessionRecord) -> Live {
+        let (tx, rx) = channel();
+        Live { rec, rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default() }
+    }
+    fn send_cmd(&self, c: BackendCmd) -> bool { self.handle.as_ref().is_some_and(|h| h.cmd_tx.send(c).is_ok()) }
+}
+
+/// Lese-/Chat-Modus: diese Tools sind gesperrt.
+const CHAT_DISALLOWED: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "ExitPlanMode"];
 
 type GitSnap = (ops::GitStatus, Vec<ops::LogEntry>, Vec<ops::Branch>, Vec<ops::StashEntry>);
 
@@ -107,6 +128,7 @@ struct App {
     toasts: toast::Toasts,
     cmd_tx: Sender<CmdMsg>,
     cmd_rx: Receiver<CmdMsg>,
+    last_usage_query: std::time::Instant,
 }
 
 impl App {
@@ -116,6 +138,7 @@ impl App {
         // Keyboard zoom is ours too (font size), so egui must not scale the whole UI on Ctrl +/-.
         cc.egui_ctx.options_mut(|o| { o.quit_shortcuts.clear(); o.zoom_with_keyboard = false; });
         crate::ui::win_fix::install(cc);
+        backend::cli::set_cli_path(settings.claude_cli_path.clone());
         theme::apply(&cc.egui_ctx, settings.theme == settings::Theme::Dark, settings.font_size);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
         let (git_tx, git_rx) = channel();
@@ -126,6 +149,7 @@ impl App {
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
+            last_usage_query: std::time::Instant::now(),
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
@@ -199,13 +223,15 @@ impl App {
             self.active = Some(i);
             return;
         }
-        let cfg = SessionConfig {
-            backend: self.settings.default_backend.clone(), model: self.settings.default_model.clone(), cwd,
-            permission_mode: if chat { PermissionMode::Plan } else { self.settings.default_permission_mode.clone() },
-            system_prompt_append: if chat { Some(CHAT_PROMPT.into()) } else { None }, resume_id: None, chat_only: chat,
-        };
-        let (tx, rx) = channel();
-        self.live.push(Live { rec: crate::store::sessions::new_record(cfg), rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false });
+        let mut cfg = SessionConfig::new(self.settings.default_backend.clone(), self.settings.default_model.clone(), cwd,
+            if chat { PermissionMode::Default } else { self.settings.default_permission_mode.clone() });
+        cfg.effort = self.settings.default_effort.clone();
+        if chat {
+            cfg.system_prompt_append = Some(CHAT_PROMPT.into());
+            cfg.chat_only = true;
+            cfg.disallowed_tools = CHAT_DISALLOWED.iter().map(|s| s.to_string()).collect();
+        }
+        self.live.push(Live::new(crate::store::sessions::new_record(cfg)));
         self.active = Some(self.live.len() - 1);
     }
 
@@ -247,11 +273,18 @@ impl App {
         match rec {
             Ok(mut rec) => {
                 if rec.cli_session_id.is_none() { rec.cli_session_id = Some(id.to_string()); }
-                let (tx, rx) = channel();
-                self.live.push(Live { rec, rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false });
+                // alte Chat-Sessions liefen im Plan-Modus: auf Manuell + gesperrte Schreib-Tools umstellen
+                if rec.cfg.chat_only && rec.cfg.disallowed_tools.is_empty() {
+                    rec.cfg.permission_mode = PermissionMode::Default;
+                    rec.cfg.disallowed_tools = CHAT_DISALLOWED.iter().map(|s| s.to_string()).collect();
+                }
+                self.live.push(Live::new(rec));
                 self.active = Some(self.live.len() - 1);
             }
-            Err(e) => self.git.info = format!("Session konnte nicht geladen werden: {e}"),
+            Err(e) => {
+                let ctx = self.ctx.clone();
+                self.toasts.error(&ctx, format!("{}: {e}", crate::ui::i18n::t("Session konnte nicht geladen werden", "Could not load session")));
+            }
         }
     }
 
@@ -296,21 +329,42 @@ impl App {
         if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::UserMessage(prompt)); }
     }
 
+    /// Modell wechseln: ohne Neustart per Control-Request; ohne laufendes Backend wirkt es beim nächsten Start.
     fn set_model(&mut self, idx: usize, m: String) {
-        self.live[idx].rec.cfg.model = m.clone();
+        let l = &mut self.live[idx];
+        l.rec.cfg.model = m.clone();
+        l.actual_model.clear();
+        l.dirty = true;
+        l.send_cmd(BackendCmd::SetModel(m.clone()));
         self.settings.default_model = m.clone();
         self.settings_dirty = true;
-        self.restart(idx);
         let ctx = self.ctx.clone();
-        self.toasts.info(&ctx, format!("{} {}", crate::ui::i18n::t("Modell:", "Model:"), input::model_label(&m)));
+        let label = input::model_display(&m, &self.settings.models_cache);
+        self.toasts.info(&ctx, format!("{} {label}", crate::ui::i18n::t("Modell:", "Model:")));
     }
 
+    /// Modus wechseln: ohne Neustart per Control-Request.
     fn set_perm(&mut self, idx: usize, m: PermissionMode) {
-        self.live[idx].rec.cfg.permission_mode = m.clone();
-        if !self.live[idx].rec.cfg.chat_only { self.settings.default_permission_mode = m.clone(); self.settings_dirty = true; }
-        self.restart(idx);
+        let l = &mut self.live[idx];
+        if l.rec.cfg.permission_mode == m { return; }
+        l.rec.cfg.permission_mode = m.clone();
+        l.dirty = true;
+        l.send_cmd(BackendCmd::SetPermissionMode(m.clone()));
+        if !l.rec.cfg.chat_only { self.settings.default_permission_mode = m.clone(); self.settings_dirty = true; }
         let ctx = self.ctx.clone();
-        self.toasts.info(&ctx, format!("{} {}", crate::ui::i18n::t("Berechtigungen:", "Permissions:"), settings_view::perm_label(&m)));
+        self.toasts.info(&ctx, format!("{} {}", crate::ui::i18n::t("Modus:", "Mode:"), settings_view::perm_label(&m)));
+    }
+
+    /// Denkaufwand ändern (CLI-Flag `--effort`): wirkt nach einem Neustart zwischen zwei Turns.
+    fn set_effort(&mut self, idx: usize, e: Option<String>) {
+        let l = &mut self.live[idx];
+        l.rec.cfg.effort = e.clone();
+        l.dirty = true;
+        if l.handle.is_some() { if l.running { l.pending_restart = true; } else { self.restart(idx); } }
+        self.settings.default_effort = e.clone();
+        self.settings_dirty = true;
+        let ctx = self.ctx.clone();
+        self.toasts.info(&ctx, format!("{} {}", crate::ui::i18n::t("Denkaufwand:", "Effort:"), input::effort_label(e.as_deref())));
     }
 
     /// Opens a session and syncs the sidebar context (Chat/Code + project) to it.
@@ -447,12 +501,39 @@ impl App {
 
     fn poll_backend(&mut self) {
         let mut notify = false;
-        for l in &mut self.live {
+        let mut limits: Vec<RateLimitInfo> = vec![];
+        let mut restart: Vec<usize> = vec![];
+        let mut infos: Vec<String> = vec![];
+        let mut new_models: Option<Vec<ModelInfo>> = None;
+        for (li, l) in self.live.iter_mut().enumerate() {
             let Some(rx) = &l.rx else { continue };
             while let Ok(ev) = rx.try_recv() {
                 l.dirty = true;
                 match ev {
-                    UiEvent::SessionInit { session_id, slash_commands, .. } => { l.rec.cli_session_id = Some(session_id); l.slash = slash_commands; }
+                    UiEvent::SessionInit { session_id, slash_commands, model, .. } => {
+                        l.rec.cli_session_id = Some(session_id); l.slash = slash_commands;
+                        if !model.is_empty() { l.actual_model = model; }
+                    }
+                    UiEvent::RateLimit(r) => limits.push(r),
+                    UiEvent::Capabilities { models, commands, .. } => {
+                        l.commands = commands;
+                        if !models.is_empty() { new_models = Some(models); }
+                    }
+                    UiEvent::ModeChanged(m) => if l.rec.cfg.permission_mode != m { l.rec.cfg.permission_mode = m; },
+                    UiEvent::ModelChanged(m) => l.actual_model = m,
+                    UiEvent::ControlFailed { subtype, .. } => {
+                        if matches!(subtype.as_str(), "set_model" | "set_permission_mode" | "set_max_thinking_tokens") {
+                            if l.running { l.pending_restart = true; } else { restart.push(li); }
+                        }
+                    }
+                    UiEvent::Context(n) => l.rec.last_context = n,
+                    UiEvent::SubTool { parent, name, input } => l.subs.entry(parent).or_default().push((name, input)),
+                    UiEvent::Compacted { pre_tokens } => {
+                        infos.push(format!("{} ({} → …)", crate::ui::i18n::t("Verlauf zusammengefasst", "History compacted"), crate::ui::i18n::tokens(pre_tokens)));
+                    }
+                    UiEvent::Retrying { attempt, delay_ms, error } => {
+                        l.note = Some(format!("{} {attempt} · {}s · {}", crate::ui::i18n::t("Neuer Versuch", "Retry"), delay_ms / 1000, error.chars().take(80).collect::<String>()));
+                    }
                     UiEvent::TextDelta(t) => match l.rec.blocks.last_mut() { Some(Block::Assistant(s)) => s.push_str(&t), _ => l.rec.blocks.push(Block::Assistant(t)) },
                     UiEvent::ThinkingDelta(t) => match l.rec.blocks.last_mut() { Some(Block::Thinking(s)) => s.push_str(&t), _ => l.rec.blocks.push(Block::Thinking(t)) },
                     UiEvent::ToolUse { id, name, input } => l.rec.blocks.push(Block::Tool { id, name, input, output: None, is_error: false }),
@@ -463,8 +544,11 @@ impl App {
                     }
                     UiEvent::PermissionRequest { id, tool, input } => l.perm = Some(chat::PermissionView { id, tool, input }),
                     UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, .. } => {
-                        l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); notify = true;
-                        l.rec.tokens_in += input_tokens; l.rec.tokens_out += output_tokens; l.rec.turns += 1; l.rec.last_context = input_tokens;
+                        l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); notify = true; l.note = None;
+                        l.rec.tokens_in += input_tokens; l.rec.tokens_out += output_tokens; l.rec.turns += 1;
+                        if l.rec.last_context == 0 { l.rec.last_context = input_tokens; }
+                        if l.pending_restart { l.pending_restart = false; restart.push(li); }
+                        else { l.send_cmd(BackendCmd::QueryUsage); }
                     }
                     UiEvent::Error(e) => { l.rec.blocks.push(Block::Error(e)); l.running = false; }
                     UiEvent::Closed => { l.running = false; l.handle = None; }
@@ -472,6 +556,27 @@ impl App {
             }
         }
         if notify { self.notify = true; }
+        if let Some(m) = new_models { if m != self.settings.models_cache { self.settings.models_cache = m; self.settings_dirty = true; } }
+        for i in restart { self.restart(i); }
+        for r in limits { self.update_limit(r); }
+        let ctx = self.ctx.clone();
+        for i in infos { self.toasts.info(&ctx, i); }
+    }
+
+    /// Neuen Stand eines Abo-Limits übernehmen (global, in den Settings gecacht).
+    fn update_limit(&mut self, r: RateLimitInfo) {
+        match self.settings.limits_cache.iter_mut().find(|x| x.kind == r.kind) {
+            Some(x) => *x = r,
+            None => self.settings.limits_cache.push(r),
+        }
+        self.settings_dirty = true;
+    }
+
+    /// Abo-Limits regelmäßig (alle 5 Min.) über eine laufende CLI abfragen.
+    fn poll_usage(&mut self) {
+        if self.last_usage_query.elapsed().as_secs() < 300 { return; }
+        self.last_usage_query = std::time::Instant::now();
+        if let Some(l) = self.live.iter().find(|l| l.handle.is_some() && l.rec.cfg.backend == BackendKind::Cli) { l.send_cmd(BackendCmd::QueryUsage); }
     }
 
     fn autosave(&mut self) {
@@ -598,6 +703,7 @@ impl eframe::App for App {
         self.poll_backend();
         self.poll_git();
         self.poll_cmd();
+        self.poll_usage();
         self.track_window(ui.ctx());
         self.autosave();
         self.refresh_index();

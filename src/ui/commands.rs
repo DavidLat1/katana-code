@@ -181,13 +181,8 @@ pub fn show(ctx: &egui::Context, modal: &mut Option<Modal>, d: &ModalData) -> Ve
                 }
             }
             Modal::Permissions => {
-                for (m2, de, en) in [
-                    (PermissionMode::Default, "Fragt vor Änderungen und Befehlen", "Asks before edits and commands"),
-                    (PermissionMode::AcceptEdits, "Dateiänderungen ohne Rückfrage, Befehle mit Rückfrage", "Edits without asking, commands with asking"),
-                    (PermissionMode::Plan, "Nur lesen und planen, nichts ändern", "Read and plan only, change nothing"),
-                    (PermissionMode::BypassPermissions, "Alles ohne Rückfrage – nur in vertrauten Projekten", "Everything without asking – trusted projects only"),
-                ] {
-                    if choice(ui, perm_label(&m2), t(de, en), *d.perm == m2) { out.push(ModalAction::SetPermission(m2)); close = true; }
+                for m2 in super::settings_view::PERM_MODES {
+                    if choice(ui, perm_label(&m2), super::settings_view::perm_desc(&m2), *d.perm == m2) { out.push(ModalAction::SetPermission(m2)); close = true; }
                 }
             }
             Modal::Usage => {

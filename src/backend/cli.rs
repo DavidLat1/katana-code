@@ -2,25 +2,25 @@
 //! als Subprozess und uebersetzt dessen JSON-Zeilen in `UiEvent`s.
 //!
 //! Architektur: ein Actor-Task (select! ueber Kommandos der UI und Zeilen des Readers) plus
-//! ein Reader-Task (zeilenweise stdout, ein `String` pro Zeile wird weitergereicht, nicht kopiert)
-//! und ein winziger stderr-Drainer (nur die letzten ~4 KB).
+//! ein Reader-Task (zeilenweise stdout) und ein winziger stderr-Drainer (nur die letzten ~4 KB).
 //!
-//! Permissions: die CLI unterstuetzt `--permission-prompt-tool stdio`. Dann schickt sie
-//! `{"type":"control_request","request_id":..,"request":{"subtype":"can_use_tool","tool_name":..,"input":..}}`
-//! auf stdout und erwartet `{"type":"control_response","response":{"subtype":"success","request_id":..,
-//! "response":{"behavior":"allow","updatedInput":<input>}}}` (bzw. `"behavior":"deny","message":..`) auf stdin.
-//! Das wird auf `UiEvent::PermissionRequest` / `BackendCmd::PermissionAnswer` abgebildet.
-//! Fallback: Fragt die CLI nie nach (z.B. wegen Allow-Regeln in den Settings oder Bypass-Modus),
-//! entstehen schlicht keine PermissionRequests; unbekannte control_requests werden mit "error" beantwortet,
-//! damit die CLI nicht haengt.
+//! Control-Protokoll (wie das offizielle Agent SDK, gegen CLI 2.1.353 geprueft):
+//! Katana -> CLI: `{"type":"control_request","request_id":..,"request":{"subtype":..}}` mit den Subtypes
+//! `initialize` (Modelle, Befehle, Account), `interrupt` (Turn abbrechen, Prozess laeuft weiter),
+//! `set_model`, `set_permission_mode`, `set_max_thinking_tokens` und `get_usage` (Abo-Limits).
+//! Die CLI antwortet mit `control_response` (`subtype` success/error).
 //!
-//! Interrupt: Prozess wird gekillt; beim naechsten UserMessage wird lazy mit `--resume <session_id>`
-//! neu gestartet. Die UI bekommt dabei ein `TurnDone` (Kosten 0), damit sie den "busy"-Zustand verlaesst.
+//! Permissions: mit `--permission-prompt-tool stdio` schickt die CLI `control_request` mit
+//! `subtype: can_use_tool` und erwartet eine `control_response` mit `behavior: allow|deny`.
+//! Unbekannte control_requests werden mit "error" beantwortet, damit die CLI nicht haengt.
+//!
+//! Debug: `KATANA_LOG_RAW=1` schreibt alle Zeilen (beide Richtungen) nach `<Datenordner>/logs/cli-raw.jsonl`.
 use crate::core::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
@@ -39,6 +39,38 @@ fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
 
+// ---------------------------------------------------------------- Programmpfad / Roh-Log
+
+static CLI_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// Pfad zur Claude CLI aus den Einstellungen (None = `claude` aus dem PATH).
+pub fn set_cli_path(p: Option<PathBuf>) {
+    *CLI_PATH.get_or_init(|| Mutex::new(None)).lock().unwrap() = p.filter(|p| !p.as_os_str().is_empty());
+}
+
+pub fn program() -> PathBuf {
+    CLI_PATH.get_or_init(|| Mutex::new(None)).lock().unwrap().clone().unwrap_or_else(|| PathBuf::from("claude"))
+}
+
+fn raw_log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("KATANA_LOG_RAW").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false))
+}
+
+pub fn raw_log_path() -> PathBuf { crate::store::settings::base_dir().join("logs").join("cli-raw.jsonl") }
+
+fn raw_log(dir: &str, line: &str) {
+    if !raw_log_enabled() { return; }
+    use std::io::Write;
+    let p = raw_log_path();
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{dir} {}", line.trim_end());
+    }
+}
+
+// ---------------------------------------------------------------- Parser
+
 /// Tool-Result-Inhalt (String oder Array von {type:text,text}) zu String.
 fn tool_result_text(c: &Value) -> String {
     match c {
@@ -47,14 +79,10 @@ fn tool_result_text(c: &Value) -> String {
             let mut out = String::new();
             for b in a {
                 if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
+                    if !out.is_empty() { out.push('\n'); }
                     out.push_str(t);
                 } else if b.get("type").and_then(|t| t.as_str()) == Some("image") {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
+                    if !out.is_empty() { out.push('\n'); }
                     out.push_str("[Bild]");
                 }
             }
@@ -65,27 +93,119 @@ fn tool_result_text(c: &Value) -> String {
     }
 }
 
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Zeitpunkt als Unix-Sekunden: Zahl (Sekunden oder Millisekunden) oder ISO-8601-String.
+fn unix_of(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_f64() {
+        let n = n as u64;
+        return Some(if n > 100_000_000_000 { n / 1000 } else { n });
+    }
+    v.as_str().and_then(crate::store::sessions::parse_iso)
+}
+
+/// Auslastung normalisieren: 0..1 bleibt, 0..100 wird geteilt.
+fn util_of(v: &Value) -> Option<f32> {
+    v.as_f64().map(|u| if u > 1.0 { (u / 100.0) as f32 } else { u as f32 })
+}
+
+fn status_for(util: Option<f32>) -> String {
+    match util { Some(u) if u >= 1.0 => "rejected", Some(u) if u >= 0.8 => "allowed_warning", Some(_) => "allowed", None => "" }.to_string()
+}
+
+/// `rate_limit_event` -> RateLimitInfo (Feldnamen camelCase oder snake_case).
+pub fn parse_rate_limit(v: &Value) -> Option<RateLimitInfo> {
+    let i = if v.get("rate_limit_info").is_some() { &v["rate_limit_info"] } else { v };
+    let f = |a: &str, b: &str| if !i[a].is_null() { i[a].clone() } else { i[b].clone() };
+    let kind = f("rateLimitType", "rate_limit_type");
+    let kind = kind.as_str().unwrap_or("five_hour").to_string();
+    let utilization = util_of(&f("utilization", "utilization"));
+    let status = f("status", "status").as_str().map(String::from).unwrap_or_else(|| status_for(utilization));
+    Some(RateLimitInfo {
+        kind,
+        status,
+        utilization,
+        resets_at: unix_of(&f("resetsAt", "resets_at")),
+        using_overage: f("isUsingOverage", "is_using_overage").as_bool().unwrap_or(false) || f("overageInUse", "overage_in_use").as_bool().unwrap_or(false),
+        seen_at: now_unix(),
+    })
+}
+
+/// Antwort von `get_usage` -> eine RateLimitInfo pro vorhandenem Limit.
+pub fn parse_usage_response(r: &Value) -> Vec<RateLimitInfo> {
+    let mut out = Vec::new();
+    let Some(map) = r["rate_limits"].as_object() else { return out };
+    for (k, l) in map {
+        if !l.is_object() { continue; }
+        let util = util_of(if !l["utilization_precise"].is_null() { &l["utilization_precise"] } else { &l["utilization"] });
+        if util.is_none() { continue; }
+        let locked = !l["locked_reason"].is_null();
+        out.push(RateLimitInfo {
+            kind: k.clone(),
+            status: if locked { "rejected".into() } else { status_for(util) },
+            utilization: util,
+            resets_at: unix_of(&l["resets_at"]),
+            using_overage: false,
+            seen_at: now_unix(),
+        });
+    }
+    out.sort_by(|a, b| a.kind.cmp(&b.kind));
+    out
+}
+
+/// Antwort von `initialize` -> Capabilities (+ aktueller Modus).
+pub fn parse_initialize(r: &Value) -> Vec<UiEvent> {
+    let models = r["models"].as_array().map(|a| a.iter().map(|m| ModelInfo {
+        value: s(&m["value"]).to_string(),
+        display_name: s(&m["displayName"]).to_string(),
+        description: s(&m["description"]).to_string(),
+        resolved: s(&m["resolvedModel"]).to_string(),
+        effort_levels: m["supportedEffortLevels"].as_array().map(|e| e.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+        overflow: m["overflow"].as_bool().unwrap_or(false),
+    }).filter(|m| !m.value.is_empty()).collect()).unwrap_or_default();
+    let commands = r["commands"].as_array().map(|a| a.iter().map(|c| CommandInfo {
+        name: s(&c["name"]).to_string(),
+        description: s(&c["description"]).to_string(),
+        argument_hint: s(&c["argumentHint"]).to_string(),
+    }).filter(|c| !c.name.is_empty()).collect()).unwrap_or_default();
+    let subscription = r["account"]["subscriptionType"].as_str().map(String::from);
+    let mut v = vec![UiEvent::Capabilities { models, commands, subscription }];
+    if let Some(m) = r["current_permission_mode"].as_str().and_then(PermissionMode::from_cli) { v.push(UiEvent::ModeChanged(m)); }
+    v
+}
+
+/// Erfolgreiche control_response auf einen eigenen Request -> UI-Events.
+pub fn control_events(subtype: &str, r: &Value) -> Vec<UiEvent> {
+    match subtype {
+        "initialize" => parse_initialize(r),
+        "set_permission_mode" => r["mode"].as_str().and_then(PermissionMode::from_cli).map(UiEvent::ModeChanged).into_iter().collect(),
+        "set_model" => r["model"].as_str().map(|m| UiEvent::ModelChanged(m.to_string())).into_iter().collect(),
+        "get_usage" => parse_usage_response(r).into_iter().map(UiEvent::RateLimit).collect(),
+        _ => vec![],
+    }
+}
+
+fn usage_input(u: &Value) -> u64 {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens")
+}
+
 /// Parst eine stdout-Zeile der CLI und haengt die resultierenden Events an `out`.
-/// Reine Funktion (ausser `st`) -> gut testbar.
+/// Reine Funktion (ausser `st`) -> gut testbar. control_response wird im Actor ausgewertet.
 pub fn parse_line(line: &str, st: &mut ParseState, out: &mut Vec<UiEvent>) {
     let line = line.trim();
-    if line.is_empty() || !line.starts_with('{') {
-        return;
-    }
-    let v: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    if line.is_empty() || !line.starts_with('{') { return; }
+    let v: Value = match serde_json::from_str(line) { Ok(v) => v, Err(_) => return };
     let ty = s(&v["type"]);
     // Subagent-Nachrichten (parent_tool_use_id gesetzt) nicht in den Hauptverlauf mischen.
-    let is_sub = !v["parent_tool_use_id"].is_null() && v.get("parent_tool_use_id").is_some();
+    let parent = v.get("parent_tool_use_id").and_then(|p| p.as_str()).filter(|p| !p.is_empty());
     match ty {
-        "system" => {
-            if s(&v["subtype"]) == "init" {
+        "system" => match s(&v["subtype"]) {
+            "init" => {
                 let strs = |k: &str| -> Vec<String> {
-                    v[k].as_array()
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                        .unwrap_or_default()
+                    v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
                 };
                 out.push(UiEvent::SessionInit {
                     session_id: s(&v["session_id"]).to_string(),
@@ -94,33 +214,45 @@ pub fn parse_line(line: &str, st: &mut ParseState, out: &mut Vec<UiEvent>) {
                     slash_commands: strs("slash_commands"),
                 });
             }
+            "status" => {
+                if let Some(m) = v["permissionMode"].as_str().and_then(PermissionMode::from_cli) { out.push(UiEvent::ModeChanged(m)); }
+            }
+            "compact_boundary" => {
+                let m = &v["compact_metadata"];
+                out.push(UiEvent::Compacted { pre_tokens: m["pre_tokens"].as_u64().or_else(|| m["preTokens"].as_u64()).unwrap_or(0) });
+            }
+            "api_retry" => out.push(UiEvent::Retrying {
+                attempt: v["attempt"].as_u64().unwrap_or(0) as u32,
+                delay_ms: v["retry_delay_ms"].as_u64().or_else(|| v["delay_ms"].as_u64()).unwrap_or(0),
+                error: v["error"].as_str().map(String::from).unwrap_or_else(|| v["error"]["message"].as_str().unwrap_or("").to_string()),
+            }),
+            _ => {}
+        },
+        "rate_limit_event" => {
+            if v.get("rate_limit_info").is_some() {
+                if let Some(r) = parse_rate_limit(&v) { out.push(UiEvent::RateLimit(r)); }
+            }
         }
         "stream_event" => {
-            if is_sub {
-                return;
-            }
+            if parent.is_some() { return; }
             let ev = &v["event"];
             match s(&ev["type"]) {
                 "message_start" => {
                     st.streamed_text = false;
                     st.streamed_thinking = false;
+                    let n = usage_input(&ev["message"]["usage"]);
+                    if n > 0 { out.push(UiEvent::Context(n)); }
                 }
                 "content_block_delta" => {
                     let d = &ev["delta"];
                     match s(&d["type"]) {
                         "text_delta" => {
                             let t = s(&d["text"]);
-                            if !t.is_empty() {
-                                st.streamed_text = true;
-                                out.push(UiEvent::TextDelta(t.to_string()));
-                            }
+                            if !t.is_empty() { st.streamed_text = true; out.push(UiEvent::TextDelta(t.to_string())); }
                         }
                         "thinking_delta" => {
                             let t = s(&d["thinking"]);
-                            if !t.is_empty() {
-                                st.streamed_thinking = true;
-                                out.push(UiEvent::ThinkingDelta(t.to_string()));
-                            }
+                            if !t.is_empty() { st.streamed_thinking = true; out.push(UiEvent::ThinkingDelta(t.to_string())); }
                         }
                         _ => {}
                     }
@@ -129,39 +261,33 @@ pub fn parse_line(line: &str, st: &mut ParseState, out: &mut Vec<UiEvent>) {
             }
         }
         "assistant" => {
-            if is_sub {
+            let Some(blocks) = v["message"]["content"].as_array() else { return };
+            if let Some(p) = parent {
+                for b in blocks {
+                    if s(&b["type"]) == "tool_use" {
+                        out.push(UiEvent::SubTool { parent: p.to_string(), name: s(&b["name"]).to_string(), input: b["input"].clone() });
+                    }
+                }
                 return;
             }
-            if let Some(blocks) = v["message"]["content"].as_array() {
-                for b in blocks {
-                    match s(&b["type"]) {
-                        "tool_use" => out.push(UiEvent::ToolUse {
-                            id: s(&b["id"]).to_string(),
-                            name: s(&b["name"]).to_string(),
-                            input: b["input"].clone(),
-                        }),
-                        // Fallback, falls ohne --include-partial-messages / ohne Deltas geliefert.
-                        "text" if !st.streamed_text => {
-                            let t = s(&b["text"]);
-                            if !t.is_empty() {
-                                out.push(UiEvent::TextDelta(t.to_string()));
-                            }
-                        }
-                        "thinking" if !st.streamed_thinking => {
-                            let t = s(&b["thinking"]);
-                            if !t.is_empty() {
-                                out.push(UiEvent::ThinkingDelta(t.to_string()));
-                            }
-                        }
-                        _ => {}
+            for b in blocks {
+                match s(&b["type"]) {
+                    "tool_use" => out.push(UiEvent::ToolUse { id: s(&b["id"]).to_string(), name: s(&b["name"]).to_string(), input: b["input"].clone() }),
+                    // Fallback, falls ohne --include-partial-messages / ohne Deltas geliefert.
+                    "text" if !st.streamed_text => {
+                        let t = s(&b["text"]);
+                        if !t.is_empty() { out.push(UiEvent::TextDelta(t.to_string())); }
                     }
+                    "thinking" if !st.streamed_thinking => {
+                        let t = s(&b["thinking"]);
+                        if !t.is_empty() { out.push(UiEvent::ThinkingDelta(t.to_string())); }
+                    }
+                    _ => {}
                 }
             }
         }
         "user" => {
-            if is_sub {
-                return;
-            }
+            if parent.is_some() { return; }
             if let Some(blocks) = v["message"]["content"].as_array() {
                 for b in blocks {
                     if s(&b["type"]) == "tool_result" {
@@ -176,8 +302,6 @@ pub fn parse_line(line: &str, st: &mut ParseState, out: &mut Vec<UiEvent>) {
         }
         "result" => {
             let u = &v["usage"];
-            let n = |k: &str| u[k].as_u64().unwrap_or(0);
-            let input = n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens");
             let total = v["total_cost_usd"].as_f64();
             let cost = total.map(|t| {
                 let d = (t - st.last_total_cost).max(0.0);
@@ -185,98 +309,101 @@ pub fn parse_line(line: &str, st: &mut ParseState, out: &mut Vec<UiEvent>) {
                 d
             });
             if v["is_error"].as_bool().unwrap_or(false) {
-                let msg = v["result"].as_str().filter(|m| !m.is_empty()).map(String::from).unwrap_or_else(|| {
-                    format!("CLI-Fehler: {}", s(&v["subtype"]))
-                });
+                let msg = v["result"].as_str().filter(|m| !m.is_empty()).map(String::from)
+                    .unwrap_or_else(|| format!("CLI error: {}", s(&v["subtype"])));
                 out.push(UiEvent::Error(msg));
             }
             out.push(UiEvent::TurnDone {
                 cost_usd: cost,
-                input_tokens: input,
-                output_tokens: n("output_tokens"),
+                input_tokens: usage_input(u),
+                output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
                 duration_ms: v["duration_ms"].as_u64().or_else(|| v["duration_api_ms"].as_u64()).unwrap_or(0),
             });
         }
         "control_request" => {
             let r = &v["request"];
             if s(&r["subtype"]) == "can_use_tool" {
-                out.push(UiEvent::PermissionRequest {
-                    id: s(&v["request_id"]).to_string(),
-                    tool: s(&r["tool_name"]).to_string(),
-                    input: r["input"].clone(),
-                });
+                out.push(UiEvent::PermissionRequest { id: s(&v["request_id"]).to_string(), tool: s(&r["tool_name"]).to_string(), input: r["input"].clone() });
             }
         }
         _ => {}
     }
 }
 
-/// JSON-Zeile fuer eine User-Nachricht.
-pub fn user_message_line(text: &str) -> String {
-    let mut l = serde_json::json!({"type":"user","message":{"role":"user","content":text}}).to_string();
+// ---------------------------------------------------------------- Zeilen nach stdin
+
+fn line_of(v: Value) -> String {
+    let mut l = v.to_string();
     l.push('\n');
     l
+}
+
+/// JSON-Zeile fuer eine User-Nachricht.
+pub fn user_message_line(text: &str) -> String {
+    line_of(json!({"type":"user","message":{"role":"user","content":text}}))
+}
+
+/// User-Nachricht mit Bildern (base64).
+pub fn user_message_images_line(text: &str, images: &[(String, String)]) -> String {
+    let mut content: Vec<Value> = images.iter().map(|(media, data)| json!({"type":"image","source":{"type":"base64","media_type":media,"data":data}})).collect();
+    if !text.is_empty() { content.push(json!({"type":"text","text":text})); }
+    line_of(json!({"type":"user","message":{"role":"user","content":content}}))
 }
 
 /// JSON-Zeile fuer die Antwort auf eine Permission-Anfrage.
 pub fn permission_response_line(request_id: &str, allow: bool, input: &Value) -> String {
-    let resp = if allow {
-        serde_json::json!({"behavior":"allow","updatedInput":input})
+    permission_reply_line(&PermissionReply { id: request_id.into(), allow, ..Default::default() }, input, &Value::Null)
+}
+
+/// Erweiterte Antwort: geaenderter Input, "nicht mehr fragen" (suggestions) und Begruendung beim Ablehnen.
+pub fn permission_reply_line(r: &PermissionReply, input: &Value, suggestions: &Value) -> String {
+    let resp = if r.allow {
+        let mut o = json!({"behavior":"allow","updatedInput": r.updated_input.clone().unwrap_or_else(|| input.clone())});
+        if r.remember && suggestions.as_array().is_some_and(|a| !a.is_empty()) { o["updatedPermissions"] = suggestions.clone(); }
+        o
     } else {
-        serde_json::json!({"behavior":"deny","message":"Vom Benutzer abgelehnt"})
+        json!({"behavior":"deny","message": r.message.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "The user denied this action.".into())})
     };
-    let mut l = serde_json::json!({
-        "type":"control_response",
-        "response":{"subtype":"success","request_id":request_id,"response":resp}
-    })
-    .to_string();
-    l.push('\n');
-    l
+    line_of(json!({"type":"control_response","response":{"subtype":"success","request_id":r.id,"response":resp}}))
 }
 
 fn error_response_line(request_id: &str, msg: &str) -> String {
-    let mut l = serde_json::json!({
-        "type":"control_response",
-        "response":{"subtype":"error","request_id":request_id,"error":msg}
-    })
-    .to_string();
-    l.push('\n');
-    l
+    line_of(json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":msg}}))
 }
 
-fn mode_str(m: &PermissionMode) -> &'static str {
-    match m {
-        PermissionMode::Default => "default",
-        PermissionMode::AcceptEdits => "acceptEdits",
-        PermissionMode::Plan => "plan",
-        PermissionMode::BypassPermissions => "bypassPermissions",
+/// Eigener Control-Request (subtype + Felder).
+pub fn control_request_line(request_id: &str, subtype: &str, fields: Value) -> String {
+    let mut req = json!({"subtype": subtype});
+    if let (Some(o), Some(f)) = (req.as_object_mut(), fields.as_object()) {
+        for (k, v) in f { o.insert(k.clone(), v.clone()); }
     }
+    line_of(json!({"type":"control_request","request_id":request_id,"request":req}))
 }
 
 /// Kommandozeilenargumente (ohne Programmname).
 pub fn build_args(cfg: &SessionConfig, resume: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--permission-prompt-tool",
-        "stdio",
-        "--permission-mode",
-        mode_str(&cfg.permission_mode),
-    ]
-    .iter()
-    .map(|x| x.to_string())
-    .collect();
-    if cfg.permission_mode == PermissionMode::BypassPermissions {
-        a.push("--allow-dangerously-skip-permissions".into());
-    }
-    if !cfg.model.trim().is_empty() {
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--permission-prompt-tool", "stdio",
+        "--permission-mode", cfg.permission_mode.cli_str(),
+        // erlaubt den spaeteren Wechsel nach Bypass per set_permission_mode (aktiviert ihn nicht)
+        "--allow-dangerously-skip-permissions",
+    ].iter().map(|x| x.to_string()).collect();
+    if !cfg.model.trim().is_empty() && cfg.model != "default" {
         a.push("--model".into());
         a.push(cfg.model.clone());
+    }
+    if let Some(e) = cfg.effort.as_ref().filter(|e| !e.is_empty()) {
+        a.push("--effort".into());
+        a.push(e.clone());
+    }
+    if !cfg.disallowed_tools.is_empty() {
+        a.push("--disallowedTools".into());
+        a.push(cfg.disallowed_tools.join(","));
+    }
+    for d in &cfg.extra_dirs {
+        a.push("--add-dir".into());
+        a.push(d.display().to_string());
     }
     if let Some(id) = resume {
         a.push("--resume".into());
@@ -288,6 +415,8 @@ pub fn build_args(cfg: &SessionConfig, resume: Option<&str>) -> Vec<String> {
     }
     a
 }
+
+// ---------------------------------------------------------------- Prozess
 
 enum Msg {
     Line(u64, String),
@@ -301,8 +430,15 @@ struct Proc {
     stderr_tail: Arc<Mutex<String>>,
 }
 
+impl Proc {
+    async fn write(&mut self, line: &str) -> bool {
+        raw_log(">", line);
+        self.stdin.write_all(line.as_bytes()).await.is_ok() && self.stdin.flush().await.is_ok()
+    }
+}
+
 fn start(cfg: &SessionConfig, resume: Option<&str>, gen_id: u64, tx: mpsc::Sender<Msg>) -> std::io::Result<Proc> {
-    let mut cmd = Command::new("claude");
+    let mut cmd = Command::new(program());
     cmd.args(build_args(cfg, resume))
         .current_dir(&cfg.cwd)
         .stdin(Stdio::piped())
@@ -323,9 +459,7 @@ fn start(cfg: &SessionConfig, resume: Option<&str>, gen_id: u64, tx: mpsc::Sende
             match rd.read_line(&mut line).await {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if tx.send(Msg::Line(gen_id, line)).await.is_err() {
-                        return;
-                    }
+                    if tx.send(Msg::Line(gen_id, line)).await.is_err() { return; }
                 }
             }
         }
@@ -337,16 +471,12 @@ fn start(cfg: &SessionConfig, resume: Option<&str>, gen_id: u64, tx: mpsc::Sende
     tokio::spawn(async move {
         let mut buf = [0u8; 1024];
         while let Ok(n) = stderr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             let mut t = tail2.lock().unwrap();
             t.push_str(&String::from_utf8_lossy(&buf[..n]));
             if t.len() > 4096 {
                 let mut cut = t.len() - 4096;
-                while !t.is_char_boundary(cut) {
-                    cut += 1;
-                }
+                while !t.is_char_boundary(cut) { cut += 1; }
                 t.drain(..cut);
             }
         }
@@ -357,6 +487,7 @@ fn start(cfg: &SessionConfig, resume: Option<&str>, gen_id: u64, tx: mpsc::Sende
 pub fn spawn(cfg: SessionConfig, ui_tx: EventTx, repaint: RepaintFn, rt: &tokio::runtime::Handle) -> BackendHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCmd>();
     rt.spawn(async move {
+        let mut cfg = cfg;
         let emit = |ev: UiEvent| {
             let _ = ui_tx.send(ev);
             repaint();
@@ -365,76 +496,114 @@ pub fn spawn(cfg: SessionConfig, ui_tx: EventTx, repaint: RepaintFn, rt: &tokio:
         let mut gen_id = 0u64;
         let mut session_id: Option<String> = cfg.resume_id.clone();
         let mut proc: Option<Proc> = None;
-        let mut pending_perm: HashMap<String, Value> = HashMap::new();
+        // offene Berechtigungsanfragen: id -> (input, permission_suggestions)
+        let mut pending_perm: HashMap<String, (Value, Value)> = HashMap::new();
+        // eigene offene Control-Requests: id -> subtype
+        let mut pending_ctrl: HashMap<String, String> = HashMap::new();
+        let mut req_n = 0u64;
         let mut st = ParseState::default();
         let mut evs: Vec<UiEvent> = Vec::new();
         let mut turn_active = false;
+        let mut interrupted = false;
 
         macro_rules! launch {
             () => {{
                 gen_id += 1;
                 st = ParseState::default();
                 match start(&cfg, session_id.as_deref(), gen_id, line_tx.clone()) {
-                    Ok(p) => {
-                        proc = Some(p);
-                        true
-                    }
+                    Ok(p) => { proc = Some(p); true }
                     Err(e) => {
-                        let hint = if e.kind() == std::io::ErrorKind::NotFound {
-                            " (ist `claude` im PATH?)"
-                        } else {
-                            ""
-                        };
-                        emit(UiEvent::Error(format!("claude konnte nicht gestartet werden: {e}{hint}")));
+                        let hint = if e.kind() == std::io::ErrorKind::NotFound { " (is `claude` in PATH? Set the path in Settings)" } else { "" };
+                        emit(UiEvent::Error(format!("claude could not be started: {e}{hint}")));
                         false
                     }
                 }
             }};
         }
+        macro_rules! control {
+            ($sub:expr, $fields:expr) => {{
+                if let Some(p) = proc.as_mut() {
+                    req_n += 1;
+                    let id = format!("kt_{gen_id}_{req_n}");
+                    pending_ctrl.insert(id.clone(), $sub.to_string());
+                    p.write(&control_request_line(&id, $sub, $fields)).await
+                } else { false }
+            }};
+        }
 
-        // Eager start, damit SessionInit/Slash-Commands frueh da sind.
-        launch!();
+        // Eager start, damit SessionInit/Capabilities frueh da sind.
+        if launch!() {
+            control!("initialize", json!({}));
+            control!("get_usage", json!({}));
+        }
 
         loop {
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     match cmd {
-                        BackendCmd::UserMessage(text) => {
-                            if proc.is_none() && !launch!() {
-                                emit(UiEvent::TurnDone { cost_usd: None, input_tokens: 0, output_tokens: 0, duration_ms: 0 });
-                                continue;
+                        BackendCmd::UserMessage(_) | BackendCmd::UserMessageWithImages { .. } => {
+                            if proc.is_none() {
+                                if !launch!() {
+                                    emit(UiEvent::TurnDone { cost_usd: None, input_tokens: 0, output_tokens: 0, duration_ms: 0 });
+                                    continue;
+                                }
+                                control!("initialize", json!({}));
                             }
-                            let p = proc.as_mut().unwrap();
+                            let line = match &cmd {
+                                BackendCmd::UserMessage(t) => user_message_line(t),
+                                BackendCmd::UserMessageWithImages { text, images } => user_message_images_line(text, images),
+                                _ => unreachable!(),
+                            };
                             turn_active = true;
-                            if p.stdin.write_all(user_message_line(&text).as_bytes()).await.is_err()
-                                || p.stdin.flush().await.is_err()
-                            {
+                            interrupted = false;
+                            if !proc.as_mut().unwrap().write(&line).await {
                                 turn_active = false;
-                                emit(UiEvent::Error("Schreiben an claude fehlgeschlagen (Prozess beendet?)".into()));
+                                emit(UiEvent::Error("Writing to claude failed (process ended?)".into()));
                                 proc = None; // naechste Nachricht startet neu mit --resume
                                 emit(UiEvent::TurnDone { cost_usd: None, input_tokens: 0, output_tokens: 0, duration_ms: 0 });
                             }
                         }
                         BackendCmd::PermissionAnswer { id, allow } => {
+                            let (input, sugg) = pending_perm.remove(&id).unwrap_or((Value::Null, Value::Null));
                             if let Some(p) = proc.as_mut() {
-                                let input = pending_perm.remove(&id).unwrap_or(Value::Null);
-                                let _ = p.stdin.write_all(permission_response_line(&id, allow, &input).as_bytes()).await;
-                                let _ = p.stdin.flush().await;
+                                p.write(&permission_reply_line(&PermissionReply { id, allow, ..Default::default() }, &input, &sugg)).await;
                             }
+                        }
+                        BackendCmd::PermissionReplyCmd(r) => {
+                            let (input, sugg) = pending_perm.remove(&r.id).unwrap_or((Value::Null, Value::Null));
+                            if let Some(p) = proc.as_mut() { p.write(&permission_reply_line(&r, &input, &sugg)).await; }
                         }
                         BackendCmd::Interrupt => {
-                            if let Some(mut p) = proc.take() {
-                                let _ = p.child.start_kill();
-                                let _ = p.child.wait().await;
-                                pending_perm.clear();
-                                // Stale Zeilen des alten Prozesses werden ueber gen_id verworfen.
-                                if turn_active {
-                                    turn_active = false;
-                                    emit(UiEvent::TurnDone { cost_usd: None, input_tokens: 0, output_tokens: 0, duration_ms: 0 });
+                            if !turn_active { continue; }
+                            // offene Rueckfragen ablehnen, dann Turn per Control-Request abbrechen (Prozess bleibt, Cache bleibt)
+                            let open: Vec<String> = pending_perm.keys().cloned().collect();
+                            for id in open {
+                                if let Some(p) = proc.as_mut() {
+                                    p.write(&permission_reply_line(&PermissionReply { id: id.clone(), allow: false, message: Some("Interrupted by the user.".into()), ..Default::default() }, &Value::Null, &Value::Null)).await;
                                 }
                             }
+                            pending_perm.clear();
+                            interrupted = true;
+                            if !control!("interrupt", json!({})) {
+                                // kein Prozess -> UI aus dem busy-Zustand holen
+                                turn_active = false;
+                                emit(UiEvent::TurnDone { cost_usd: None, input_tokens: 0, output_tokens: 0, duration_ms: 0 });
+                            }
                         }
+                        BackendCmd::SetModel(m) => {
+                            cfg.model = m.clone();
+                            let val = if m.trim().is_empty() { "default".to_string() } else { m };
+                            control!("set_model", json!({"model": val}));
+                        }
+                        BackendCmd::SetPermissionMode(m) => {
+                            cfg.permission_mode = m.clone();
+                            if !control!("set_permission_mode", json!({"mode": m.cli_str()})) {
+                                emit(UiEvent::ModeChanged(m));
+                            }
+                        }
+                        BackendCmd::SetThinking(n) => { control!("set_max_thinking_tokens", json!({"max_thinking_tokens": n})); }
+                        BackendCmd::QueryUsage => { control!("get_usage", json!({})); }
                         BackendCmd::Shutdown => break,
                     }
                 }
@@ -443,27 +612,48 @@ pub fn spawn(cfg: SessionConfig, ui_tx: EventTx, repaint: RepaintFn, rt: &tokio:
                     match msg {
                         Msg::Line(g, line) => {
                             if g != gen_id { continue; }
+                            raw_log("<", &line);
+                            let is_ctrl = line.contains("\"control_");
+                            let v: Option<Value> = if is_ctrl { serde_json::from_str(&line).ok() } else { None };
+                            // Antworten auf eigene Control-Requests
+                            if let Some(v) = v.as_ref().filter(|v| s(&v["type"]) == "control_response") {
+                                let r = &v["response"];
+                                if let Some(sub) = pending_ctrl.remove(s(&r["request_id"])) {
+                                    if s(&r["subtype"]) == "success" {
+                                        for ev in control_events(&sub, &r["response"]) { emit(ev); }
+                                    } else {
+                                        let err = r["error"].as_str().unwrap_or("error").to_string();
+                                        if sub == "interrupt" {
+                                            // Fallback: Prozess beenden, naechste Nachricht startet mit --resume
+                                            if let Some(mut p) = proc.take() { let _ = p.child.start_kill(); let _ = p.child.wait().await; }
+                                            if turn_active { turn_active = false; emit(UiEvent::TurnDone { cost_usd: None, input_tokens: 0, output_tokens: 0, duration_ms: 0 }); }
+                                        }
+                                        emit(UiEvent::ControlFailed { subtype: sub, error: err });
+                                    }
+                                }
+                                continue;
+                            }
                             evs.clear();
                             parse_line(&line, &mut st, &mut evs);
                             for ev in evs.drain(..) {
                                 match &ev {
-                                    UiEvent::SessionInit { session_id: sid, .. } if !sid.is_empty() => {
-                                        session_id = Some(sid.clone());
-                                    }
+                                    UiEvent::SessionInit { session_id: sid, .. } if !sid.is_empty() => session_id = Some(sid.clone()),
                                     UiEvent::PermissionRequest { id, input, .. } => {
-                                        pending_perm.insert(id.clone(), input.clone());
+                                        let sugg = v.as_ref().map(|v| v["request"]["permission_suggestions"].clone()).unwrap_or(Value::Null);
+                                        pending_perm.insert(id.clone(), (input.clone(), sugg));
                                     }
-                                    UiEvent::TurnDone { .. } => turn_active = false,
+                                    UiEvent::ModeChanged(m) => cfg.permission_mode = m.clone(),
+                                    UiEvent::TurnDone { .. } => { turn_active = false; }
+                                    // Abbruch durch den Nutzer ist kein Fehler
+                                    UiEvent::Error(_) if interrupted => continue,
                                     _ => {}
                                 }
                                 emit(ev);
                             }
+                            if !turn_active { interrupted = false; }
                             // Unbekannte control_requests beantworten, sonst wartet die CLI evtl. endlos.
-                            if line.contains("\"control_request\"") && !line.contains("\"can_use_tool\"") {
-                                if let (Some(p), Ok(v)) = (proc.as_mut(), serde_json::from_str::<Value>(&line)) {
-                                    let _ = p.stdin.write_all(error_response_line(s(&v["request_id"]), "nicht unterstuetzt").as_bytes()).await;
-                                    let _ = p.stdin.flush().await;
-                                }
+                            if let Some(v) = v.as_ref().filter(|v| s(&v["type"]) == "control_request" && s(&v["request"]["subtype"]) != "can_use_tool") {
+                                if let Some(p) = proc.as_mut() { p.write(&error_response_line(s(&v["request_id"]), "not supported")).await; }
                             }
                         }
                         Msg::Eof(g) => {
@@ -472,15 +662,15 @@ pub fn spawn(cfg: SessionConfig, ui_tx: EventTx, repaint: RepaintFn, rt: &tokio:
                                 let status = p.child.wait().await.ok();
                                 let tail = p.stderr_tail.lock().unwrap().trim().to_string();
                                 let failed = status.map(|s| !s.success()).unwrap_or(true);
-                                if failed || !tail.is_empty() && turn_active {
+                                if (failed || !tail.is_empty() && turn_active) && !interrupted {
                                     emit(UiEvent::Error(if tail.is_empty() {
-                                        format!("claude beendet ({})", status.map(|s| s.to_string()).unwrap_or_default())
-                                    } else {
-                                        tail
-                                    }));
+                                        format!("claude exited ({})", status.map(|s| s.to_string()).unwrap_or_default())
+                                    } else { tail }));
                                 }
+                                let _ = p.gen_id;
                             }
                             pending_perm.clear();
+                            pending_ctrl.clear();
                             if turn_active {
                                 turn_active = false;
                                 emit(UiEvent::TurnDone { cost_usd: None, input_tokens: 0, output_tokens: 0, duration_ms: 0 });
@@ -495,14 +685,10 @@ pub fn spawn(cfg: SessionConfig, ui_tx: EventTx, repaint: RepaintFn, rt: &tokio:
             let _ = p.child.start_kill();
             let _ = p.child.wait().await;
         }
-        let _ = p_unused();
         emit(UiEvent::Closed);
     });
     BackendHandle { cmd_tx }
 }
-
-#[inline]
-fn p_unused() {}
 
 #[cfg(test)]
 mod tests {
@@ -511,9 +697,7 @@ mod tests {
     fn run(lines: &[&str]) -> Vec<UiEvent> {
         let mut st = ParseState::default();
         let mut out = Vec::new();
-        for l in lines {
-            parse_line(l, &mut st, &mut out);
-        }
+        for l in lines { parse_line(l, &mut st, &mut out); }
         out
     }
 
@@ -543,6 +727,12 @@ mod tests {
     }
 
     #[test]
+    fn context_from_message_start() {
+        let e = run(&[r#"{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":1000,"cache_creation_input_tokens":20}}},"parent_tool_use_id":null}"#]);
+        assert!(matches!(&e[0], UiEvent::Context(1023)));
+    }
+
+    #[test]
     fn assistant_text_fallback_without_deltas() {
         let e = run(&[r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Yo"}]},"parent_tool_use_id":null}"#]);
         assert!(matches!(&e[0], UiEvent::TextDelta(t) if t == "Yo"));
@@ -567,9 +757,13 @@ mod tests {
     }
 
     #[test]
-    fn subagent_messages_skipped() {
-        let e = run(&[r#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]},"parent_tool_use_id":"toolu_1"}"#]);
-        assert!(e.is_empty());
+    fn subagent_text_skipped_tools_forwarded() {
+        let e = run(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]},"parent_tool_use_id":"toolu_1"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"Grep","input":{"pattern":"fn"}}]},"parent_tool_use_id":"toolu_1"}"#,
+        ]);
+        assert_eq!(e.len(), 1);
+        assert!(matches!(&e[0], UiEvent::SubTool { parent, name, .. } if parent == "toolu_1" && name == "Grep"));
     }
 
     #[test]
@@ -578,10 +772,7 @@ mod tests {
         let l2 = r#"{"duration_ms":20,"type":"result","total_cost_usd":0.75,"usage":{"input_tokens":1,"output_tokens":3}}"#;
         let e = run(&[l1, l2]);
         match (&e[0], &e[1]) {
-            (
-                UiEvent::TurnDone { cost_usd: Some(c1), input_tokens: i1, output_tokens: o1, duration_ms: d1 },
-                UiEvent::TurnDone { cost_usd: Some(c2), .. },
-            ) => {
+            (UiEvent::TurnDone { cost_usd: Some(c1), input_tokens: i1, output_tokens: o1, duration_ms: d1 }, UiEvent::TurnDone { cost_usd: Some(c2), .. }) => {
                 assert!((c1 - 0.5).abs() < 1e-9 && (c2 - 0.25).abs() < 1e-9);
                 assert_eq!((*i1, *o1, *d1), (10, 7, 10));
             }
@@ -600,7 +791,7 @@ mod tests {
     fn permission_request_and_response() {
         let e = run(&[r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"x"}}}"#]);
         assert!(matches!(&e[0], UiEvent::PermissionRequest { id, tool, input } if id == "r1" && tool == "Write" && input["file_path"] == "x"));
-        let l = permission_response_line("r1", true, &serde_json::json!({"a":1}));
+        let l = permission_response_line("r1", true, &json!({"a":1}));
         let v: Value = serde_json::from_str(&l).unwrap();
         assert_eq!(v["response"]["request_id"], "r1");
         assert_eq!(v["response"]["response"]["behavior"], "allow");
@@ -610,8 +801,89 @@ mod tests {
     }
 
     #[test]
+    fn permission_reply_extended() {
+        let sugg = json!([{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"session"}]);
+        let r = PermissionReply { id: "r2".into(), allow: true, remember: true, ..Default::default() };
+        let v: Value = serde_json::from_str(&permission_reply_line(&r, &json!({"c":1}), &sugg)).unwrap();
+        assert_eq!(v["response"]["response"]["updatedPermissions"][0]["destination"], "session");
+        let r = PermissionReply { id: "r2".into(), allow: true, updated_input: Some(json!({"answers":{"q":"a"}})), ..Default::default() };
+        let v: Value = serde_json::from_str(&permission_reply_line(&r, &json!({"c":1}), &Value::Null)).unwrap();
+        assert_eq!(v["response"]["response"]["updatedInput"]["answers"]["q"], "a");
+        assert!(v["response"]["response"].get("updatedPermissions").is_none());
+        let r = PermissionReply { id: "r2".into(), allow: false, message: Some("lieber X".into()), ..Default::default() };
+        let v: Value = serde_json::from_str(&permission_reply_line(&r, &Value::Null, &Value::Null)).unwrap();
+        assert_eq!(v["response"]["response"]["message"], "lieber X");
+    }
+
+    #[test]
     fn garbage_ignored() {
-        assert!(run(&["", "nicht json", "{kaputt", r#"{"type":"rate_limit_event"}"#]).is_empty());
+        assert!(run(&["", "nicht json", "{kaputt", r#"{"type":"unbekannt"}"#]).is_empty());
+    }
+
+    #[test]
+    fn rate_limit_event() {
+        let e = run(&[r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1797183906,"rateLimitType":"five_hour","utilization":0.85,"isUsingOverage":false},"session_id":"x"}"#]);
+        match &e[0] {
+            UiEvent::RateLimit(r) => {
+                assert_eq!(r.kind, "five_hour");
+                assert_eq!(r.status, "allowed_warning");
+                assert_eq!(r.resets_at, Some(1797183906));
+                assert!((r.utilization.unwrap() - 0.85).abs() < 1e-6);
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn usage_response() {
+        let r = json!({"rate_limits":{"five_hour":{"utilization":19,"utilization_precise":18.2,"resets_at":"2026-12-19T18:30:00+00:00","locked_reason":null},"seven_day":{"utilization":23,"resets_at":"2026-12-21T09:00:00+00:00","locked_reason":null},"seven_day_opus":null,"extra_usage":{"is_enabled":false}}});
+        let v = parse_usage_response(&r);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].kind, "five_hour");
+        assert!((v[0].utilization.unwrap() - 0.182).abs() < 1e-4);
+        assert_eq!(v[0].status, "allowed");
+        assert_eq!(v[0].resets_at, crate::store::sessions::parse_iso("2026-12-19T18:30:00Z"));
+    }
+
+    #[test]
+    fn initialize_response() {
+        let r = json!({"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Opus 5.5","supportedEffortLevels":["low","high"]},{"value":"claude-opus-4-6","displayName":"Opus 4.6","description":"x","overflow":true}],
+            "commands":[{"name":"Git","description":"Git chain","argumentHint":""}],"account":{"subscriptionType":"Claude Pro"},"current_permission_mode":"default"});
+        let e = parse_initialize(&r);
+        match &e[0] {
+            UiEvent::Capabilities { models, commands, subscription } => {
+                assert_eq!(models.len(), 2);
+                assert_eq!(models[0].effort_levels, vec!["low", "high"]);
+                assert!(models[1].overflow);
+                assert_eq!(commands[0].name, "Git");
+                assert_eq!(subscription.as_deref(), Some("Claude Pro"));
+            }
+            _ => panic!(),
+        }
+        assert!(matches!(&e[1], UiEvent::ModeChanged(PermissionMode::Default)));
+        assert!(matches!(&control_events("set_permission_mode", &json!({"mode":"auto"}))[0], UiEvent::ModeChanged(PermissionMode::Auto)));
+        assert!(matches!(&control_events("set_model", &json!({"model":"claude-haiku-5-5"}))[0], UiEvent::ModelChanged(m) if m == "claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn status_and_compact() {
+        let e = run(&[
+            r#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}"#,
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":12345}}"#,
+        ]);
+        assert!(matches!(&e[0], UiEvent::ModeChanged(PermissionMode::AcceptEdits)));
+        assert!(matches!(&e[1], UiEvent::Compacted { pre_tokens: 12345 }));
+    }
+
+    #[test]
+    fn control_line_format() {
+        let v: Value = serde_json::from_str(&control_request_line("kt_1", "set_model", json!({"model":"haiku"}))).unwrap();
+        assert_eq!(v["type"], "control_request");
+        assert_eq!(v["request"]["subtype"], "set_model");
+        assert_eq!(v["request"]["model"], "haiku");
+        let img: Value = serde_json::from_str(&user_message_images_line("sieh", &[("image/png".into(), "AAA".into())])).unwrap();
+        assert_eq!(img["message"]["content"][0]["source"]["media_type"], "image/png");
+        assert_eq!(img["message"]["content"][1]["text"], "sieh");
     }
 
     #[test]
@@ -620,21 +892,21 @@ mod tests {
         assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
         let v: Value = serde_json::from_str(&l).unwrap();
         assert_eq!(v["message"]["content"], "a \"b\"\nc");
-        let cfg = SessionConfig {
-            backend: BackendKind::Cli,
-            model: "opus".into(),
-            cwd: ".".into(),
-            permission_mode: PermissionMode::Plan,
-            system_prompt_append: Some("x".into()),
-            resume_id: None,
-            chat_only: false,
-        };
+        let mut cfg = SessionConfig::new(BackendKind::Cli, "opus".into(), ".".into(), PermissionMode::Plan);
+        cfg.system_prompt_append = Some("x".into());
+        cfg.effort = Some("high".into());
+        cfg.disallowed_tools = vec!["Write".into(), "Edit".into()];
         let a = build_args(&cfg, Some("sid"));
         assert!(a.windows(2).any(|w| w == ["--resume", "sid"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(a.windows(2).any(|w| w == ["--append-system-prompt", "x"]));
+        assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(a.windows(2).any(|w| w == ["--disallowedTools", "Write,Edit"]));
+        cfg.model = "default".into();
+        assert!(!build_args(&cfg, None).iter().any(|x| x == "--model"));
     }
 }
 
 // change 001 - CLI-Backend: spawn, Actor-Loop, stream-json Parser, Permission-Protokoll, Tests
 // change 002 - Test an chat_only angepasst
+// change 003 - Control-Protokoll: initialize, interrupt ohne Prozess-Kill, set_model, set_permission_mode, set_max_thinking_tokens, get_usage - rate_limit_event, Kontext aus message_start, Subagent-Tools, compact_boundary, Roh-Log KATANA_LOG_RAW, erweiterte Permission-Antworten, Bilder, Effort und disallowedTools, CLI-Pfad aus den Einstellungen
