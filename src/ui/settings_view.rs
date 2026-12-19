@@ -13,6 +13,9 @@ pub struct SettingsState {
     pub cli_logged_in: Option<bool>,
     pub gh_info: Option<String>,
     pub status: String,
+    /// Ergebnis von `claude --version` (None = Prüfung läuft).
+    pub cli_version: Option<Result<String, String>>,
+    confirm_wipe: bool,
 }
 
 pub enum SettingsAction {
@@ -22,6 +25,12 @@ pub enum SettingsAction {
     CheckGh,
     OpenDataDir,
     RefreshUsage,
+    TestCli,
+    PickCli,
+    ResetCli,
+    EditGlobalMemory,
+    RestoreHidden,
+    WipeSessions,
 }
 
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -173,6 +182,22 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                     ui.label(RichText::new(if ok { "●" } else { "○" }).color(if ok { p.green } else { p.red }));
                 });
                 ui.separator();
+                let path_txt = s.claude_cli_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| t("claude (aus dem PATH)", "claude (from PATH)").into());
+                let ver = match &st.cli_version {
+                    None => t("wird geprüft …", "checking …").to_string(),
+                    Some(Ok(v)) => format!("✓ {v}"),
+                    Some(Err(e)) => format!("✗ {e}"),
+                };
+                row(ui, t("Pfad zur Claude CLI", "Claude CLI path"), &format!("{path_txt}\n{ver}"), |ui| {
+                    if ui.button(t("Testen", "Test")).clicked() { a.push(SettingsAction::TestCli); }
+                    if s.claude_cli_path.is_some() && ui.button(t("Zurücksetzen", "Reset")).clicked() { a.push(SettingsAction::ResetCli); }
+                    if ui.button(t("Wählen …", "Choose …")).clicked() { a.push(SettingsAction::PickCli); }
+                });
+                ui.separator();
+                row(ui, t("Globale CLAUDE.md", "Global CLAUDE.md"), t("Anweisungen für alle Projekte (~/.claude/CLAUDE.md)", "Instructions for all projects (~/.claude/CLAUDE.md)"), |ui| {
+                    if ui.button(t("Bearbeiten …", "Edit …")).clicked() { a.push(SettingsAction::EditGlobalMemory); }
+                });
+                ui.separator();
                 let hint = match st.has_key { Some(true) => t("Sicher im Windows-Schlüsselbund gespeichert", "Stored securely in Windows Credential Manager"), _ => t("Noch kein Key gespeichert", "No key stored yet") };
                 row(ui, t("Anthropic API-Key", "Anthropic API key"), hint, |ui| {
                     if st.has_key == Some(true) && ui.button(t("Löschen", "Remove")).clicked() { a.push(SettingsAction::DeleteApiKey); }
@@ -205,16 +230,41 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 });
             });
 
+            section(ui, t("DATENSCHUTZ", "PRIVACY"), |ui| {
+                let n = s.hidden_sessions.len();
+                row(ui, &format!("{} ({n})", t("Ausgeblendete CLI-Sessions", "Hidden CLI sessions")), t("Gelöschte Sessions der Claude CLI wieder in der Liste zeigen", "Show deleted Claude CLI sessions in the list again"), |ui| {
+                    if ui.add_enabled(n > 0, egui::Button::new(t("Zurückholen", "Restore"))).clicked() { a.push(SettingsAction::RestoreHidden); }
+                });
+                ui.separator();
+                row(ui, t("Alle lokalen Sessions löschen", "Delete all local sessions"), t("Löscht die in Katana Code gespeicherten Verläufe. Sessions der Claude CLI werden nur ausgeblendet.", "Deletes the conversations stored by Katana Code. Claude CLI sessions are only hidden."), |ui| {
+                    if st.confirm_wipe {
+                        if ui.button(t("Abbrechen", "Cancel")).clicked() { st.confirm_wipe = false; }
+                        if ui.button(RichText::new(t("Wirklich alles löschen", "Really delete everything")).color(p.red)).clicked() { a.push(SettingsAction::WipeSessions); st.confirm_wipe = false; }
+                    } else if ui.button(RichText::new(t("Löschen …", "Delete …")).color(p.red)).clicked() {
+                        st.confirm_wipe = true;
+                    }
+                });
+            });
+
             section(ui, t("TASTENKÜRZEL", "KEYBOARD SHORTCUTS"), |ui| {
                 let keys: &[(&str, &str, &str)] = &[
                     ("Strg+N", "Neue Session", "New session"),
                     ("Strg+O", "Projektordner öffnen", "Open project folder"),
                     ("Strg+K", "Sessions durchsuchen", "Search sessions"),
+                    ("Strg+Shift+P", "Befehlspalette", "Command palette"),
+                    ("Strg+Shift+I", "Modell wählen", "Choose model"),
+                    ("Strg+Shift+E", "Denkaufwand", "Effort"),
+                    ("Strg+Shift+M", "Modus wählen", "Choose mode"),
+                    ("Shift+Tab", "Modus wechseln (Manuell → Edits → Plan → Auto)", "Cycle mode (Manual → Edits → Plan → Auto)"),
+                    ("Strg+Shift+D", "Änderungen und Dateien", "Changes and files"),
                     ("Strg+B", "Seitenleiste ein/aus", "Toggle sidebar"),
                     ("Strg+,", "Einstellungen", "Settings"),
                     ("Strg+Shift+G", "Git", "Git"),
+                    ("Strg+V", "Bild aus der Zwischenablage anhängen", "Attach image from clipboard"),
+                    ("↑ / ↓", "Frühere Eingaben (leeres Eingabefeld)", "Earlier prompts (empty composer)"),
+                    ("1 / 2 / 3", "Antwort auf eine Rückfrage", "Answer a permission request"),
                     ("Strg + / − / 0", "Schrift größer / kleiner / Standard", "Font bigger / smaller / reset"),
-                    ("Esc", "Antwort stoppen", "Stop response"),
+                    ("Esc", "Antwort stoppen bzw. Rückfrage ablehnen", "Stop response or deny request"),
                     ("Tab", "Befehl oder @Datei vervollständigen", "Complete command or @file"),
                 ];
                 egui::Grid::new("keys").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
@@ -244,3 +294,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 004 - Modi Manuell Edits Plan Auto Ohne-Rueckfrage mit Beschreibung und Symbol, Karte Nutzung mit Limit-Balken
 // change 005 - Modell-Auswahl mit Anzeigenamen aus der CLI, Standard-Denkaufwand
 // change 006 - Design wie Windows, Schalter fuer Benachrichtigungen und Tray-Symbol
+// change 007 - CLI-Pfad waehlen und testen, globale CLAUDE.md bearbeiten, Datenschutz-Karte, neue Tastenkuerzel

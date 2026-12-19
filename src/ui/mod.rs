@@ -16,4 +16,5 @@ pub mod attach;
 pub mod side_panel;
 pub mod tray;
 pub mod palette;
+pub mod onboarding;
 pub mod win_fix;

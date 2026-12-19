@@ -52,6 +52,8 @@ pub struct Settings {
     pub notifications: bool,
     /// Tray-Symbol mit Status.
     pub tray_icon: bool,
+    /// Einrichtungskarte ausgeblendet.
+    pub setup_dismissed: bool,
 }
 
 impl Default for Settings {
@@ -82,6 +84,7 @@ impl Default for Settings {
             archived_sessions: Vec::new(),
             notifications: true,
             tray_icon: true,
+            setup_dismissed: false,
         }
     }
 }
@@ -224,3 +227,4 @@ mod tests {
 // change 005 - Cache fuer Limits und Modelle, ausgeblendete CLI-Sessions, Standard-Denkaufwand
 // change 006 - angeheftete und archivierte Sessions
 // change 007 - Theme System, Benachrichtigungen und Tray-Symbol schaltbar
+// change 008 - Einrichtungskarte ausblendbar

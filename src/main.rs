@@ -105,6 +105,7 @@ enum GitMsg {
     /// Schneller Git-Stand für Composer und Seitenleiste (None = kein Repository).
     Quick(std::path::PathBuf, Option<ui::side_panel::QuickGit>),
     PanelDiff(String, String),
+    CliVersion(Result<String, String>),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -178,11 +179,28 @@ impl App {
         };
         app.set_view.has_key = Some(settings::get_api_key().is_some());
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
+        app.check_cli();
         app.switch_context();
         app
     }
 
     fn is_dark(&self) -> bool { dark_for(self.settings.theme, &self.ctx) }
+
+    /// `claude --version` im Hintergrund ausführen (Einrichtung und Einstellungen).
+    fn check_cli(&mut self) {
+        self.set_view.cli_version = None;
+        self.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
+        let tx = self.git_tx.clone(); let ctx = self.ctx.clone();
+        let prog = backend::cli::program().to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let cwd = std::env::temp_dir();
+            let r = ops::run(&prog, &cwd, &["--version"]).map(|v| v.trim().to_string()).map_err(|e| {
+                let s = e.to_string();
+                if s.contains("not found") || s.contains("program not found") || s.contains("cannot find") || s.contains("os error 2") { format!("{prog}: {}", crate::ui::i18n::t("nicht gefunden", "not found")) } else { s }
+            });
+            let _ = tx.send(GitMsg::CliVersion(r)); ctx.request_repaint();
+        });
+    }
 
     fn cwd(&self) -> PathBuf {
         self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.cfg.cwd.clone())
@@ -626,6 +644,41 @@ impl App {
         true
     }
 
+    /// Pfad zur Claude CLI wählen (claude.exe oder claude.cmd).
+    fn pick_cli(&mut self) {
+        if let Some(f) = rfd::FileDialog::new().set_title(crate::ui::i18n::t("Claude CLI wählen", "Choose Claude CLI")).add_filter("claude", &["exe", "cmd", "bat", "ps1"]).pick_file() {
+            backend::cli::set_cli_path(Some(f.clone()));
+            self.settings.claude_cli_path = Some(f);
+            self.settings_dirty = true;
+            self.check_cli();
+        }
+    }
+
+    /// Alle lokal gespeicherten Sessions löschen; CLI-Sessions nur ausblenden.
+    fn wipe_sessions(&mut self) {
+        for l in &mut self.live {
+            if let Some(h) = l.handle.take() { let _ = h.cmd_tx.send(BackendCmd::Shutdown); }
+        }
+        let mut n = 0;
+        for e in self.index.clone() {
+            if e.id.starts_with("cli:") { if !self.settings.hidden_sessions.contains(&e.id) { self.settings.hidden_sessions.push(e.id.clone()); } }
+            else if self.store.delete(&e.id).is_ok() { n += 1; }
+        }
+        for e in self.cli_cache.clone() {
+            if !self.settings.hidden_sessions.contains(&e.id) { self.settings.hidden_sessions.push(e.id.clone()); }
+        }
+        self.settings.pinned_sessions.clear();
+        self.settings.archived_sessions.clear();
+        self.settings_dirty = true;
+        self.live.clear();
+        self.active = None;
+        self.index_dirty = true;
+        self.chat.reset();
+        self.switch_context();
+        let ctx = self.ctx.clone();
+        self.toasts.info(&ctx, format!("{n} {}", crate::ui::i18n::t("Sessions gelöscht", "sessions deleted")));
+    }
+
     /// Datei über den Dialog anhängen: als @-Erwähnung in den Composer.
     fn attach_file(&mut self, idx: usize) {
         let cwd = self.live[idx].rec.cfg.cwd.clone();
@@ -913,6 +966,7 @@ impl App {
                     self.quick = Some(q.unwrap_or(ui::side_panel::QuickGit { cwd, ..Default::default() }));
                 }
                 GitMsg::PanelDiff(f, d) => self.panel.diff = Some((f, d)),
+                GitMsg::CliVersion(r) => self.set_view.cli_version = Some(r),
                 GitMsg::Info(i) => if !i.is_empty() { if i.starts_with("Fehler") { self.toasts.error(&self.ctx, i.clone()); } else { self.toasts.info(&self.ctx, i.clone()); } self.git.info = i },
                 GitMsg::Message(m) => self.git.message = m,
                 GitMsg::Prs(r) => match r { Ok(v) => self.git.prs = Some(v), Err(e) => { self.git.prs = Some(vec![]); self.toasts.error(&self.ctx, e); } },
@@ -1112,6 +1166,7 @@ impl eframe::App for App {
         let mut git_actions = vec![];
         let mut set_actions = vec![];
         let mut panel_actions: Vec<ui::side_panel::PanelAction> = vec![];
+        let mut setup_actions: Vec<ui::onboarding::SetupAction> = vec![];
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 24, right: 24, top: 0, bottom: 10 })).show(ui, |ui| {
             match self.side.view {
                 sidebar::View::Chat => {
@@ -1146,6 +1201,23 @@ impl eframe::App for App {
                         });
                     });
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                        // Einrichtung: CLI fehlt oder nicht angemeldet (nur im leeren Chat)
+                        if l.rec.blocks.is_empty() && l.rec.cfg.backend == BackendKind::Cli && !self.settings.setup_dismissed {
+                            let project = if l.rec.cfg.chat_only { None } else { Some(l.rec.cfg.cwd.as_path()) };
+                            let info = ui::onboarding::SetupInfo {
+                                cli: self.set_view.cli_version.as_ref(), logged_in: self.set_view.cli_logged_in.unwrap_or(false),
+                                has_key: self.set_view.has_key.unwrap_or(false), code_mode: !l.rec.cfg.chat_only, project,
+                            };
+                            if ui::onboarding::needed(&info) {
+                                let avail = ui.available_width();
+                                let w = (avail - 40.0).clamp(200.0, 680.0).round();
+                                ui.add_space(24.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(theme::snapped_pad(ui, ((avail - w) / 2.0).max(0.0).round()));
+                                    ui.vertical(|ui| { ui.set_width(w); setup_actions = ui::onboarding::show(ui, &info); });
+                                });
+                            }
+                        }
                         self.chat.set_session(&l.rec.id);
                         self.chat.font_size = self.settings.font_size;
                         self.chat.chat_only = l.rec.cfg.chat_only;
@@ -1247,6 +1319,24 @@ impl eframe::App for App {
                 }
                 settings_view::SettingsAction::CheckGh => { let g = repo::gh_auth_status(); self.set_view.gh_info = Some(g.message); }
                 settings_view::SettingsAction::OpenDataDir => { let _ = std::process::Command::new("explorer").arg(settings::base_dir()).spawn(); }
+                settings_view::SettingsAction::TestCli => self.check_cli(),
+                settings_view::SettingsAction::PickCli => self.pick_cli(),
+                settings_view::SettingsAction::ResetCli => {
+                    self.settings.claude_cli_path = None; self.settings_dirty = true;
+                    backend::cli::set_cli_path(None);
+                    self.check_cli();
+                }
+                settings_view::SettingsAction::EditGlobalMemory => {
+                    let path = settings::claude_home().join("CLAUDE.md");
+                    let text = std::fs::read_to_string(&path);
+                    self.modal = Some(commands::Modal::Memory { existed: text.is_ok(), text: text.unwrap_or_default(), path });
+                }
+                settings_view::SettingsAction::RestoreHidden => {
+                    self.settings.hidden_sessions.clear(); self.settings_dirty = true;
+                    self.cli_scan = None; self.index_dirty = true;
+                    self.toasts.info(ui.ctx(), t("CLI-Sessions werden wieder angezeigt.", "CLI sessions are shown again."));
+                }
+                settings_view::SettingsAction::WipeSessions => self.wipe_sessions(),
                 settings_view::SettingsAction::RefreshUsage => { self.last_usage_query = std::time::Instant::now() - std::time::Duration::from_secs(600); self.poll_usage(); }
             }
         }
@@ -1265,6 +1355,16 @@ impl eframe::App for App {
             self.side.view = sidebar::View::Chat;
         }
         if let Some(e) = self.input.attach_error.take() { self.toasts.error(ui.ctx(), e); }
+        for a in setup_actions {
+            use ui::onboarding::SetupAction as SA;
+            match a {
+                SA::PickCli => self.pick_cli(),
+                SA::Recheck => { self.check_cli(); self.set_view.has_key = Some(settings::get_api_key().is_some()); }
+                SA::OpenFolder => self.pick_project(),
+                SA::Settings => self.side.view = sidebar::View::Settings,
+                SA::Dismiss => { self.settings.setup_dismissed = true; self.settings_dirty = true; }
+            }
+        }
         for a in panel_actions {
             use ui::side_panel::PanelAction as PA;
             let cwd = self.cwd();
@@ -1411,3 +1511,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 022 - Sidebar: Anheften und Archivieren werden in den Einstellungen gespeichert
 // change 023 - rechte Seitenleiste mit Aenderungen und Dateibaum, Branch und Aenderungsanzahl unter dem Composer, Strg+Shift+D
 // change 024 - Tray-Symbol mit Status, Windows-Benachrichtigungen, Befehlspalette Strg+Shift+P, Design wie Windows, App-Symbol
+// change 025 - Einrichtungskarte beim ersten Start, CLI-Pfad waehlen und testen, globale CLAUDE.md, Sessions loeschen und CLI-Sessions zurueckholen
