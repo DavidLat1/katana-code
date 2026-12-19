@@ -671,6 +671,14 @@ mod sample {
         rec.blocks.push(Block::User("Zeig mir mal, wie Markdown aussieht".into()));
         rec.blocks.push(Block::Assistant(include_str!("../../docs/md-sample.md").into()));
         crate::store::sessions::Store::open_default().save(&rec).unwrap();
+        let mut cfg2 = rec.cfg.clone();
+        cfg2.resume_id = None;
+        let mut r2 = crate::store::sessions::new_record(cfg2);
+        r2.title = "Reise nach Lissabon planen".into();
+        r2.updated_unix = 3_999_999_000;
+        r2.blocks.push(Block::User("Was sollte ich in Lissabon sehen?".into()));
+        r2.blocks.push(Block::Assistant("Ein paar Klassiker:\n\n- **Alfama** zu Fuß erkunden\n- Tram `28` nehmen\n- Sonnenuntergang am *Miradouro da Graça*".into()));
+        crate::store::sessions::Store::open_default().save(&r2).unwrap();
     }
 }
 // change 002 - Feinschliff: haengende Einrueckung fuer Listen, Abstaende je Blocktyp, ruhiger Inline-Code mit Innenabstand, echte Kursivschnitte, Zeilenabstand 1.5

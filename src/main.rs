@@ -338,6 +338,39 @@ impl App {
         }
     }
 
+    /// Tab nach vorn holen: passt Chat/Code-Modus und Projekt an die Session an.
+    fn activate_tab(&mut self, i: usize) {
+        let Some(l) = self.live.get(i) else { return };
+        let (chat, cwd) = (l.rec.cfg.chat_only, l.rec.cfg.cwd.clone());
+        if self.settings.code_mode == chat { self.settings.code_mode = !chat; self.settings_dirty = true; }
+        if !chat && self.project().map_or(true, |p| !sidebar::same_path(&p, &cwd)) {
+            self.settings.add_recent_project(&cwd); self.settings_dirty = true;
+            self.git.status = None; self.git.diff.clear();
+        }
+        self.active = Some(i);
+        self.side.view = sidebar::View::Chat;
+        self.input.focus_next = true;
+        self.quick_at = None;
+    }
+
+    /// Tab schließen: speichert, beendet den CLI-Prozess und wechselt zum Nachbarn.
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.live.len() { return; }
+        if !self.live[i].rec.blocks.is_empty() && self.store.save(&self.live[i].rec).is_ok() { self.index_dirty = true; }
+        self.restart(i);
+        self.live.remove(i);
+        match self.active {
+            Some(a) if a == i => {
+                self.active = None;
+                let visible = |l: &Live| !l.rec.blocks.is_empty() || l.running;
+                let next = (i..self.live.len()).find(|&j| visible(&self.live[j])).or_else(|| (0..i.min(self.live.len())).rev().find(|&j| visible(&self.live[j])));
+                match next { Some(j) => self.activate_tab(j), None => self.switch_context() }
+            }
+            Some(a) if a > i => self.active = Some(a - 1),
+            _ => {}
+        }
+    }
+
     /// Index einer offenen Session (lokale ID oder `cli:<id>` ihrer CLI-Session).
     fn live_index(&self, id: &str) -> Option<usize> {
         let cli = id.strip_prefix("cli:");
@@ -1041,10 +1074,11 @@ impl eframe::App for App {
                 p(A::Changes, in_chat), p(A::CycleMode, in_chat), p(A::NewSession, true), p(A::Settings, true),
                 p(A::ToggleSidebar, true), p(A::OpenFolder, true), p(A::Search, true), p(A::ZoomIn, true),
                 p(A::ZoomOut, true), p(A::ZoomReset, true),
-                any_running && !capturing && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                p(A::PrevTab, true), p(A::NextTab, true), p(A::CloseTab, true),
             ]
         });
-        let [k_pal, k_git, k_model, k_effort, k_mode, k_panel, k_cycle, k_new, k_set, k_side, k_open, k_search, k_zin, k_zout, k_z0, k_esc] = k;
+        let [k_pal, k_git, k_model, k_effort, k_mode, k_panel, k_cycle, k_new, k_set, k_side, k_open, k_search, k_zin, k_zout, k_z0, k_prev_tab, k_next_tab, k_close_tab] = k;
+        let k_esc = any_running && !capturing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if k_panel { self.panel.open = !self.panel.open; if self.panel.open { self.quick_at = None; } }
         if k_pal { self.palette.toggle(); }
         // Theme „System“ folgt Windows: bei Wechsel neu anwenden
@@ -1098,14 +1132,34 @@ impl eframe::App for App {
             sidebar::View::Git => ("Git".to_string(), project.as_deref().map(sidebar::project_name).unwrap_or_default()),
             sidebar::View::Settings => (t("Einstellungen", "Settings").to_string(), String::new()),
         };
+        // Tabs: alle offenen Sessions mit Inhalt (plus die aktive)
+        let tab_idx: Vec<usize> = self.live.iter().enumerate()
+            .filter(|(i, l)| !l.rec.blocks.is_empty() || l.running || Some(*i) == self.active)
+            .map(|(i, _)| i).collect();
+        let tabs: Vec<titlebar::TabInfo> = tab_idx.iter().map(|&i| {
+            let l = &self.live[i];
+            titlebar::TabInfo { title: sidebar::display_title(&l.rec.title).to_string(), running: l.running, waiting: !l.perms.is_empty(), chat: l.rec.cfg.chat_only }
+        }).collect();
+        let active_tab = if self.side.view == sidebar::View::Chat { self.active.and_then(|a| tab_idx.iter().position(|&i| i == a)) } else { None };
         let mut top_actions = vec![];
         egui::Panel::top("topbar").exact_size(titlebar::HEIGHT).resizable(false).show_separator_line(false)
             .frame(egui::Frame::new().fill(p.bg))
-            .show(ui, |ui| { top_actions = titlebar::top_bar(ui, &title, &subtitle, self.settings.sidebar_open, maxi); });
+            .show(ui, |ui| { top_actions = titlebar::top_bar(ui, &title, &subtitle, self.settings.sidebar_open, maxi, &tabs, active_tab); });
+        if (k_next_tab || k_prev_tab) && tab_idx.len() >= 2 {
+            let cur = active_tab.unwrap_or(0);
+            let n = if k_next_tab { (cur + 1) % tab_idx.len() } else { (cur + tab_idx.len() - 1) % tab_idx.len() };
+            top_actions.push(titlebar::TitleAction::SelectTab(n));
+        }
+        if k_close_tab { if let Some(n) = active_tab { top_actions.push(titlebar::TitleAction::CloseTab(n)); } }
 
         let mut pick = k_open;
         for a in top_actions {
-            match a { titlebar::TitleAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; } }
+            match a {
+                titlebar::TitleAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
+                titlebar::TitleAction::SelectTab(n) => if let Some(&i) = tab_idx.get(n) { self.activate_tab(i) },
+                titlebar::TitleAction::CloseTab(n) => if let Some(&i) = tab_idx.get(n) { self.close_tab(i) },
+                titlebar::TitleAction::NewTab => self.new_session(),
+            }
         }
         for a in side_actions {
             match a {
@@ -1550,3 +1604,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 026 - Turn-Statistik unter Antworten, Abo-Art aus der CLI, Fehler von Control-Requests als Hinweis, /thinking, toter Code entfernt
 // change 027 - Automatische Titel: nach der ersten Antwort schreibt Haiku einen kurzen Titel, manuelle Titel bleiben unberuehrt
 // change 028 - Tastenkuerzel ueber die eigene Belegung, ruhen waehrend der Aufnahme in den Einstellungen
+// change 029 - Tabs: offene Sessions als Tabs, Wechsel passt Modus und Projekt an, Schliessen speichert und beendet den Prozess, Strg+Tab und Strg+W

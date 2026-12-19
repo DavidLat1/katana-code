@@ -9,7 +9,92 @@ const GAP: f32 = 20.0;
 
 pub enum TitleAction {
     ToggleSidebar,
+    /// Tab gewählt (Index in der übergebenen Tab-Liste).
+    SelectTab(usize),
+    CloseTab(usize),
+    NewTab,
 }
+
+/// Ein offener Tab in der Titelleiste.
+pub struct TabInfo {
+    pub title: String,
+    pub running: bool,
+    /// Claude wartet auf eine Antwort (Rückfrage, Plan, Frage).
+    pub waiting: bool,
+    pub chat: bool,
+}
+
+const TAB_H: f32 = 30.0;
+
+/// Tab-Leiste zwischen `x0` und `x1`. Gibt die gewählte Aktion zurück.
+fn tab_strip(ui: &mut egui::Ui, x0: f32, x1: f32, cy: f32, tabs: &[TabInfo], active: Option<usize>, actions: &mut Vec<TitleAction>) {
+    let p = pal_ui(ui);
+    let plus_w = 30.0;
+    let avail = (x1 - x0 - plus_w - 6.0).max(80.0);
+    let w = (avail / tabs.len() as f32).clamp(64.0, 210.0);
+    let font = egui::FontId::proportional(12.5);
+    let now = ui.ctx().input(|i| i.time);
+    let mut x = x0;
+    for (n, tab) in tabs.iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(x, cy - TAB_H / 2.0), vec2(w - 4.0, TAB_H));
+        let r = ui.interact(rect, ui.scope_id().with(("tab", n)), Sense::click());
+        let is_active = active == Some(n);
+        let hover = r.hovered();
+        if is_active { ui.painter().rect_filled(rect, 8, p.card); }
+        else if hover { ui.painter().rect_filled(rect, 8, p.card_hover.gamma_multiply(0.6)); }
+        // Status links: arbeitet (pulsierender Punkt), wartet (gelb), sonst Chat/Code-Kürzel
+        let mut tx = rect.min.x + 12.0;
+        let dot_c = pos2(rect.min.x + 13.0, rect.center().y);
+        if tab.waiting {
+            ui.painter().circle_filled(dot_c, 3.5, p.yellow);
+            tx += 10.0;
+        } else if tab.running {
+            let a = 0.45 + 0.55 * ((now * 3.0).sin() as f32 * 0.5 + 0.5);
+            ui.painter().circle_filled(dot_c, 3.5, p.accent.gamma_multiply(a));
+            tx += 10.0;
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        let close_w = if hover || is_active { 22.0 } else { 6.0 };
+        let max_text = (rect.max.x - close_w - tx - 4.0).max(10.0);
+        let col = if is_active { p.text } else { p.dim };
+        let mut title = tab.title.clone();
+        let mut g = ui.painter().layout_no_wrap(title.clone(), font.clone(), col);
+        while g.size().x > max_text && title.chars().count() > 2 {
+            title = title.chars().take(title.chars().count().saturating_sub(2)).collect::<String>().trim_end().to_string() + "…";
+            title = title.trim_end_matches("……").to_string();
+            g = ui.painter().layout_no_wrap(title.clone(), font.clone(), col);
+        }
+        ui.painter().galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, col);
+        // Schließen-Knopf
+        let mut close_hit = false;
+        if hover || is_active {
+            let c = pos2(rect.max.x - 13.0, rect.center().y);
+            let cr = Rect::from_center_size(c, vec2(18.0, 18.0));
+            let cresp = ui.interact(cr, ui.scope_id().with(("tab_close", n)), Sense::click());
+            if cresp.hovered() { ui.painter().rect_filled(cr, 5, p.card_hover); }
+            glyph_close(ui.painter(), c, if cresp.hovered() { p.text } else { p.dim });
+            if cresp.clicked() { close_hit = true; actions.push(TitleAction::CloseTab(n)); }
+            cresp.on_hover_text(t_close());
+        }
+        if !close_hit {
+            if r.clicked() { actions.push(TitleAction::SelectTab(n)); }
+            if r.middle_clicked() { actions.push(TitleAction::CloseTab(n)); }
+        }
+        r.on_hover_text(format!("{}{}", tab.title, if tab.chat { " · Chat" } else { "" }));
+        x += w;
+    }
+    // Neuer Tab
+    let pr = Rect::from_center_size(pos2(x + plus_w / 2.0, cy), vec2(26.0, 26.0));
+    let resp = ui.interact(pr, ui.scope_id().with("tab_new"), Sense::click());
+    if resp.hovered() { ui.painter().rect_filled(pr, 7, p.card_hover); }
+    let s = Stroke::new(1.4, if resp.hovered() { p.text } else { p.dim });
+    let c = pr.center();
+    ui.painter().line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], s);
+    ui.painter().line_segment([c + vec2(0.0, -5.0), c + vec2(0.0, 5.0)], s);
+    if resp.on_hover_text(t("Neue Session", "New session")).clicked() { actions.push(TitleAction::NewTab); }
+}
+
+fn t_close() -> &'static str { t("Tab schließen (Mittelklick)", "Close tab (middle click)") }
 
 /// Width taken by the three lights incl. padding.
 pub const LIGHTS_W: f32 = 14.0 + GAP * 2.0 + R * 2.0 + 14.0;
@@ -84,7 +169,7 @@ pub fn sidebar_button(ui: &mut egui::Ui, center: Pos2) -> bool {
 }
 
 /// Slim top bar over the main area. Shows lights only when the sidebar is hidden.
-pub fn top_bar(ui: &mut egui::Ui, title: &str, subtitle: &str, sidebar_open: bool, maximized: bool) -> Vec<TitleAction> {
+pub fn top_bar(ui: &mut egui::Ui, title: &str, subtitle: &str, sidebar_open: bool, maximized: bool, tabs: &[TabInfo], active_tab: Option<usize>) -> Vec<TitleAction> {
     let p = pal_ui(ui);
     let mut actions = Vec::new();
     let rect = ui.max_rect();
@@ -97,7 +182,11 @@ pub fn top_bar(ui: &mut egui::Ui, title: &str, subtitle: &str, sidebar_open: boo
         if sidebar_button(ui, pos2(x + 14.0, cy)) { actions.push(TitleAction::ToggleSidebar); }
         x += 36.0;
     }
-    let _ = x;
+    // Ab zwei offenen Sessions: Tabs statt zentriertem Titel
+    if tabs.len() >= 2 {
+        tab_strip(ui, x + 4.0, rect.max.x - 16.0, cy, tabs, active_tab, &mut actions);
+        return actions;
+    }
     let mut tt = title.to_string();
     if tt.chars().count() > 70 { tt = tt.chars().take(69).collect::<String>() + "…"; }
     let galley = ui.painter().layout_no_wrap(tt, egui::FontId::proportional(13.5), p.text);
@@ -114,3 +203,4 @@ pub fn top_bar(ui: &mut egui::Ui, title: &str, subtitle: &str, sidebar_open: boo
 
 // change 001 - titlebar.rs: macOS-Titelleiste mit Ampel-Punkten, Drag, Projektwahl
 // change 002 - Ampel-Punkte mit echten macOS-Vektor-Icons, grau bei inaktivem Fenster, Seitenleisten-Icon, Projektwahl in die Seitenleiste verschoben
+// change 003 - Tabs in der Titelleiste ab zwei offenen Sessions: Status-Punkt, Schliessen per Klick oder Mittelklick, Plus fuer neue Session
