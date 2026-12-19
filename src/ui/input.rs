@@ -732,7 +732,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
             let on = if crate::ui::i18n::en() { "on" } else { "an" };
             (format!("{} {} {on}  ({})", super::settings_view::perm_icon(info.perm), perm_label(info.perm), t("Shift+Tab zum Wechseln", "Shift+Tab to cycle")), mode_color(p, info.perm))
         } else {
-            (t("Enter senden · Shift+Enter neue Zeile · / Befehle · @ Dateien", "Enter send · Shift+Enter new line · / commands · @ files").to_string(), p.dim)
+            if info.chat_only {
+                (t("KI kann Fehler machen. Bitte überprüfe die Antworten.", "AI can make mistakes. Please double-check answers.").to_string(), p.dim)
+            } else {
+                (t("Enter senden · Shift+Enter neue Zeile · / Befehle · @ Dateien", "Enter send · Shift+Enter new line · / commands · @ files").to_string(), p.dim)
+            }
         };
         let g = ui.painter().layout_no_wrap(hint.0.clone(), FontId::proportional(11.0), hint.1);
         let left = ((full - g.size().x) / 2.0 - used).max(8.0);
@@ -800,3 +804,4 @@ mod walk_tests {
 // change 007 - Branch und Aenderungen unter dem Composer, Dateien-Knopf, Dateiliste fuer den Dateibaum
 // change 008 - Modell-Menue mit Gruppen fuer andere Anbieter, Modelle laden, Chip mit Anbieter-Kuerzel
 // change 009 - Modell-Menue mit Codex und Antigravity: Standard, bekannte Modelle, eigenes Modell per Suche
+// change 010 - Hinweis unter dem Eingabefeld im Chat-Modus: KI kann Fehler machen

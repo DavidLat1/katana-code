@@ -131,6 +131,10 @@ struct App {
     set_view: settings_view::SettingsState,
     /// Eingerichtete andere Anbieter (IDs).
     provider_ready: Vec<String>,
+    /// Angefangener Text je Session (Session-ID → Entwurf) und wem der aktuelle Eingabetext gehört.
+    drafts: std::collections::HashMap<String, String>,
+    draft_owner: Option<String>,
+    draft_n: usize,
     /// Installierte Abo-CLIs.
     agents: Vec<BackendKind>,
     git: git_panel::GitViewState,
@@ -183,7 +187,7 @@ impl App {
         let mut app = App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
-            set_view: Default::default(), provider_ready: vec![], agents: vec![], git: git_panel::GitViewState { repo_public: false, ..Default::default() },
+            set_view: Default::default(), provider_ready: vec![], drafts: Default::default(), draft_owner: None, draft_n: 0, agents: vec![], git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             panel: Default::default(), palette: Default::default(), notices: vec![], last_dark: dark_for(settings.theme, &cc.egui_ctx), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
@@ -352,6 +356,21 @@ impl App {
     }
 
     /// Tab nach vorn holen: passt Chat/Code-Modus und Projekt an die Session an.
+    /// Entwurf pro Session: beim Wechsel den Eingabetext der alten Session merken und den der neuen laden.
+    fn swap_draft(&mut self) {
+        let now = self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.id.clone());
+        if now == self.draft_owner { return; }
+        // gleiche Session mit neuer ID (z. B. umbenannte CLI-Session): Text behalten
+        if let Some(old) = &self.draft_owner { if !self.live.iter().any(|l| &l.rec.id == old) && self.live.len() == self.draft_n { self.draft_owner = now; return; } }
+        if let Some(old) = self.draft_owner.take() {
+            let txt = std::mem::take(&mut self.input.text);
+            if txt.trim().is_empty() { self.drafts.remove(&old); } else { self.drafts.insert(old, txt); }
+        }
+        if let Some(id) = &now { self.input.text = self.drafts.remove(id).unwrap_or_default(); }
+        self.draft_owner = now;
+        self.draft_n = self.live.len();
+    }
+
     fn activate_tab(&mut self, i: usize) {
         let Some(l) = self.live.get(i) else { return };
         let (chat, cwd) = (l.rec.cfg.chat_only, l.rec.cfg.cwd.clone());
@@ -1205,6 +1224,7 @@ impl eframe::App for App {
         self.track_window(ui.ctx());
         self.autosave();
         self.refresh_index();
+        self.swap_draft();
         // Esc gehört der offenen Rückfrage-Karte (= Nein), sonst stoppt es die Antwort
         let any_running = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.running && l.perms.is_empty());
         // Tastenkürzel aus der eigenen Belegung (Einstellungen → Tastenkürzel); während der Aufnahme eines Kürzels ruhen sie
@@ -1774,3 +1794,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 031 - Anbieter in der Oberflaeche: Modelle laden, Modell eines Anbieters waehlen und zurueck zu Claude, Keys speichern und testen
 // change 032 - Codex und Antigravity als Backend: Start, Wechsel mit Verlaufsuebergabe, Modellwahl, Status und Anmeldung
 // change 033 - Einstellungen ohne aeusseren Scrollbereich, Anbieter hinzufuegen oeffnet direkt die Seite KI-Anbieter
+// change 034 - Entwurf pro Session: angefangener Text bleibt beim Wechseln der Session erhalten

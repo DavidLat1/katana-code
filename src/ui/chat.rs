@@ -270,10 +270,25 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
             }
         });
 
-    // Scrolled up: round button that jumps back to the newest message.
+    // Hochgescrollt: kein Auto-Scroll; runder Knopf bzw. während einer Antwort die Pille „Neue Antwort“
     let max_off = (out.content_size.y - out.inner_rect.height()).max(0.0);
     let away = max_off - out.state.clamped_offset().y;
-    if away > 120.0 {
+    if away > 120.0 && streaming {
+        let p = pal_ui(ui);
+        let label = tr("Neue Antwort", "New reply");
+        let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(12.5), p.text);
+        let size = Vec2::new(g.size().x + 44.0, 32.0);
+        let c = egui::pos2(theme::snap(ui, out.inner_rect.center().x), theme::snap(ui, out.inner_rect.max.y - 30.0));
+        let rect = egui::Rect::from_center_size(c, size);
+        let r = ui.interact(rect, ui.make_persistent_id("kt_new_reply"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let painter = ui.painter();
+        painter.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), 16, egui::Color32::from_black_alpha(40));
+        painter.rect_filled(rect, 16, if r.hovered() { p.card_hover } else { p.card });
+        painter.rect_stroke(rect, 16, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        icons::paint(painter, Icon::ArrowDown, egui::pos2(rect.min.x + 18.0, c.y), 13.0, p.accent);
+        painter.galley(egui::pos2(rect.min.x + 30.0, c.y - g.size().y / 2.0), g, p.text);
+        if r.clicked() { st.jump_to = Some(max_off); ui.ctx().request_repaint(); }
+    } else if away > 120.0 {
         let p = pal_ui(ui);
         let c = egui::pos2(theme::snap(ui, out.inner_rect.center().x), theme::snap(ui, out.inner_rect.max.y - 30.0));
         let rect = egui::Rect::from_center_size(c, Vec2::splat(36.0));
@@ -696,6 +711,23 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
                 ui.label(RichText::new(tr("Die Reset-Zeit siehst du am Nutzungsring unten links oder mit /usage.", "See the reset time at the usage ring or with /usage.")).size(12.0).color(p.dim));
             });
         }
+        Block::Error(e) if is_cut_error(e) => {
+            // Antwort an der Längengrenze abgeschnitten: ruhiger Hinweis mit „Weiter“
+            egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Die Antwort hat die Längengrenze erreicht.", "The answer hit the length limit.")).color(p.dim));
+                    if idx + 1 == all.len() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let b = egui::Button::new(RichText::new(tr("Weiter", "Continue")).color(egui::Color32::WHITE)).fill(p.accent).corner_radius(8);
+                            if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                actions.push(ChatAction::Suggest(tr("Bitte fahre genau dort fort, wo du aufgehört hast.", "Please continue exactly where you left off.").to_string()));
+                            }
+                        });
+                    }
+                });
+            });
+        }
         Block::Error(e) => {
             egui::Frame::new().fill(p.red_bg).stroke(Stroke::new(1.0, p.red)).corner_radius(10).inner_margin(12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -713,6 +745,12 @@ fn markdown(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, text: &str, key: 
     }
     let entry = &st.md[&idx];
     render_nodes(ui, &entry.nodes, p, idx);
+}
+
+/// Antwort wegen der maximalen Länge abgeschnitten?
+pub fn is_cut_error(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.contains("max_tokens") || l.contains("max_output_tokens") || l.contains("output token maximum")
 }
 
 /// Fehlertext der CLI/API bei erreichtem Nutzungslimit?
@@ -906,6 +944,8 @@ mod group_tests {
         let b = vec![Block::User("x".into()), t("Read", true), t("Read", true), t("Edit", true), Block::Assistant("a".into()), t("Bash", true), t("Bash", false)];
         let g = tool_groups(&b);
         assert_eq!(g, vec![None, Some(1), Some(1), Some(1), None, None, None]);
+        assert!(is_cut_error("Antwort wegen max_tokens abgeschnitten."));
+        assert!(!is_cut_error("Netzwerkfehler"));
         let (s, err) = group_summary(&b[1..4]);
         assert!(s.contains('2') && s.contains('1'), "{s}");
         assert_eq!(err, 0);
@@ -925,3 +965,4 @@ mod group_tests {
 // change 010 - Bearbeiten-Stift und Kopieren an eigenen Nachrichten, Retry-Icon
 // change 011 - Dauer, Tokens und Kosten des Turns unter der Antwort
 // change 012 - Tool-Aufrufe gruppiert mit Zusammenfassung, Statuszeile mit aktueller Taetigkeit, Denkdauer, Vektor-Icons statt Emojis
+// change 013 - Weiter-Knopf bei abgeschnittener Antwort, Pille Neue Antwort beim Hochscrollen waehrend des Streamens
