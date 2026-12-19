@@ -609,7 +609,10 @@ impl App {
                         if l.pending_restart { l.pending_restart = false; restart.push(li); }
                         else { l.send_cmd(BackendCmd::QueryUsage); }
                     }
-                    UiEvent::Error(e) => { l.rec.blocks.push(Block::Error(e)); l.running = false; }
+                    UiEvent::Error(e) => {
+                        if chat::is_limit_error(&e) { l.send_cmd(BackendCmd::QueryUsage); }
+                        l.rec.blocks.push(Block::Error(e)); l.running = false;
+                    }
                     UiEvent::Closed => { l.running = false; l.handle = None; l.perms.clear(); }
                 }
             }
@@ -803,7 +806,7 @@ impl eframe::App for App {
             let inp = sidebar::SidebarInput {
                 sessions: &items, active: active_id.as_deref(), code_mode: self.settings.code_mode,
                 project: if self.settings.code_mode { project.as_deref() } else { None },
-                recent: &self.settings.recent_projects, maximized: maxi, total_tokens,
+                recent: &self.settings.recent_projects, maximized: maxi, limits: &self.settings.limits_cache,
             };
             let r = egui::Panel::left("sidebar").default_size(self.settings.sidebar_width.round()).size_range(230.0..=440.0).resizable(true)
                 .frame(egui::Frame::new().fill(p.sidebar).inner_margin(egui::Margin { left: 10, right: 10, top: 4, bottom: 0 }))
@@ -867,7 +870,7 @@ impl eframe::App for App {
                 sidebar::View::Chat => {
                     let l = &self.live[idx];
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
-                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only };
+                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: 0 };
                         // same column as the chat (centered, max 780) instead of the full width
                         let avail = ui.available_width();
                         let w = (avail - 40.0).clamp(200.0, 780.0).round();
@@ -935,6 +938,7 @@ impl eframe::App for App {
                 }
                 settings_view::SettingsAction::CheckGh => { let g = repo::gh_auth_status(); self.set_view.gh_info = Some(g.message); }
                 settings_view::SettingsAction::OpenDataDir => { let _ = std::process::Command::new("explorer").arg(settings::base_dir()).spawn(); }
+                settings_view::SettingsAction::RefreshUsage => { self.last_usage_query = std::time::Instant::now() - std::time::Duration::from_secs(600); self.poll_usage(); }
             }
         }
         // ---- Drag & drop: dropped files become @mentions ----
@@ -975,6 +979,7 @@ impl eframe::App for App {
                 model: &l.rec.cfg.model, perm: &l.rec.cfg.permission_mode, backend: settings_view::backend_label(&l.rec.cfg.backend),
                 tokens_in: l.rec.tokens_in, tokens_out: l.rec.tokens_out, turns: l.rec.turns, last_context: l.rec.last_context,
                 total_tokens, sessions: &items, session_id: &l.rec.id, cli_session: l.rec.cli_session_id.as_deref(), cwd: &l.rec.cfg.cwd, title: &l.rec.title,
+                limits: &self.settings.limits_cache, cost_usd: l.rec.total_cost_usd, is_api: l.rec.cfg.backend == BackendKind::Api, actual_model: &l.actual_model,
             };
             let acts = commands::show(ui.ctx(), &mut self.modal, &data);
             for a in acts {
@@ -986,6 +991,8 @@ impl eframe::App for App {
                         Ok(_) => self.toasts.info(ui.ctx(), t("CLAUDE.md gespeichert", "CLAUDE.md saved")),
                         Err(e) => self.toasts.error(ui.ctx(), format!("{}: {e}", t("Fehler", "Error"))),
                     },
+                    commands::ModalAction::RefreshUsage => { self.last_usage_query = std::time::Instant::now() - std::time::Duration::from_secs(600); self.poll_usage(); }
+                    commands::ModalAction::CliContext => self.send_raw(idx, "/context".into(), "/context".into()),
                 }
             }
         }
@@ -1019,3 +1026,4 @@ impl eframe::App for App {
 // change 014 - Control-Protokoll: Modell und Modus ohne Neustart, Limits, Kontext, Subagents, Chat-Modus mit gesperrten Schreib-Tools statt Plan, Fehler beim Laden als Toast
 // change 015 - Berechtigungsanfragen als Warteschlange, Stop und Esc verwerfen offene Karten
 // change 016 - CLI-Sessions: lokale Kopie beim Fortsetzen und Umbenennen, Loeschen blendet aus, Speichern alle 10 s waehrend einer Antwort, Retry ersetzt die letzte Antwort, Fehler als Toast
+// change 017 - Nutzungslimits: Sidebar-Ring, Composer-Banner, /usage mit Abo-Limits, Abfrage alle 5 Min und nach jeder Antwort

@@ -43,6 +43,24 @@ pub struct InputInfo<'a> {
     pub cwd: &'a Path,
     pub context: u64,
     pub chat_only: bool,
+    pub limits: &'a [crate::core::RateLimitInfo],
+    /// Tatsächliches Modell (aus der CLI), sonst leer.
+    pub actual_model: &'a str,
+    pub models: &'a [crate::core::ModelInfo],
+    pub effort: Option<&'a str>,
+    /// Hinweis während der Arbeit (z. B. Retry).
+    pub note: Option<&'a str>,
+    /// Anzahl wartender Nachrichten.
+    pub queued: usize,
+}
+
+/// Kontextfenster eines Modells (Tokens).
+pub fn context_window(model: &str, used: u64) -> u64 {
+    let m = model.to_lowercase();
+    let w = if m.contains("[1m]") || m.contains("-1m") { 1_000_000 }
+        else if m.contains("opus-5") || m.contains("sonnet-5") || m.contains("fable-5") || m.contains("opus-4-6") || m.contains("opus-4-7") || m.contains("opus-4-8") { 1_000_000 }
+        else { 200_000 };
+    if used > w { 1_000_000 } else { w }
 }
 
 enum Sugg { Cmd { name: String, args: &'static str, desc: String }, File(String) }
@@ -273,6 +291,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         st.focus_next = true;
     }
 
+    // ---- Limit-Hinweis (ab 80 %) bzw. roter Banner bei erreichtem Limit ----
+    let blocked = super::usage::composer_banner(ui, info.limits);
+    if let Some(n) = info.note {
+        ui.label(RichText::new(n).size(11.5).color(p.yellow));
+        ui.add_space(2.0);
+    }
+
     // ---- Composer card ----
     let stroke = if focused { Stroke::new(1.0, p.accent.gamma_multiply(0.55)) } else { Stroke::new(1.0, p.border) };
     egui::Frame::new().fill(p.input_bg).stroke(stroke).corner_radius(18).inner_margin(egui::Margin { left: 16, right: 10, top: 12, bottom: 8 }).show(ui, |ui| {
@@ -317,23 +342,23 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
                     icons::paint(ui.painter(), Icon::Stop, rect.center(), 16.0, p.text);
                     if r.on_hover_text(t("Stoppen (Esc)", "Stop (Esc)")).clicked() { actions.push(InputAction::Stop); }
                 } else {
-                    let fill = if empty { p.accent.gamma_multiply(0.45) } else if r.hovered() { p.accent_hover } else { p.accent };
+                    let fill = if empty || blocked { p.accent.gamma_multiply(0.45) } else if r.hovered() { p.accent_hover } else { p.accent };
                     ui.painter().circle_filled(rect.center(), 15.0, fill);
                     icons::paint(ui.painter(), Icon::ArrowUp, rect.center(), 15.0, p.accent_text);
-                    if r.on_hover_text(t("Senden (Enter)", "Send (Enter)")).clicked() { send = true; }
+                    let tip = if blocked { t("Limit erreicht – Senden bis zum Reset gesperrt", "Limit reached – sending blocked until reset") } else { t("Senden (Enter)", "Send (Enter)") };
+                    if r.on_hover_text(tip).clicked() { send = true; }
                 }
                 if info.context > 0 {
-                    let frac = (info.context as f32 / 200_000.0).clamp(0.0, 1.0);
+                    let model = if info.actual_model.is_empty() { info.model } else { info.actual_model };
+                    let win = context_window(model, info.context);
+                    let frac = (info.context as f32 / win as f32).clamp(0.0, 1.0);
                     let (rect, r) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                    let c = rect.center();
-                    ui.painter().circle_stroke(c, 8.0, Stroke::new(2.4, p.card_hover));
-                    let n = 40;
-                    let pts: Vec<egui::Pos2> = (0..=((n as f32 * frac) as usize)).map(|k| {
-                        let a = -std::f32::consts::FRAC_PI_2 + k as f32 / n as f32 * std::f32::consts::TAU;
-                        c + vec2(a.cos(), a.sin()) * 8.0
-                    }).collect();
-                    if pts.len() > 1 { ui.painter().add(egui::Shape::line(pts, Stroke::new(2.4, if frac > 0.85 { p.red } else { p.accent }))); }
-                    if r.on_hover_text(format!("{}: {} / 200k ({:.0} %)", t("Kontext", "Context"), i18n::tokens(info.context), frac * 100.0)).clicked() { actions.push(InputAction::OpenContext); }
+                    super::usage::paint_ring(ui.painter(), rect.center(), 8.0, 2.4, frac, p.card_hover, if frac > 0.85 { p.red } else { p.accent });
+                    if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                    if r.on_hover_text(format!("{}: {} / {} ({:.0} %)", t("Kontext", "Context"), i18n::tokens(info.context), i18n::tokens(win), frac * 100.0)).clicked() { actions.push(InputAction::OpenContext); }
+                }
+                if info.backend == &BackendKind::Cli || !info.limits.is_empty() {
+                    super::usage::ring_button(ui, info.limits, 26.0);
                 }
             });
         });
@@ -343,6 +368,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         ui.label(RichText::new(t("Enter senden · Shift+Enter neue Zeile · / Befehle · @ Dateien", "Enter send · Shift+Enter new line · / commands · @ files")).size(11.0).color(p.dim));
     });
 
+    // Slash-Befehle (z. B. /usage) gehen auch bei erreichtem Limit
+    if send && blocked && !st.text.trim_start().starts_with('/') { send = false; }
     if send && !info.running {
         let tx = st.text.trim().to_string();
         st.text.clear();
@@ -384,3 +411,4 @@ mod walk_tests {
         assert!(!st.file_hits("").is_empty());
     }
 }
+// change 003 - Limit-Banner ueber dem Composer, Senden bei erreichtem Limit gesperrt, Nutzungsring, Kontextfenster je Modell

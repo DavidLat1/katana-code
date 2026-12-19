@@ -86,6 +86,9 @@ pub enum ModalAction {
     SetPermission(PermissionMode),
     Open(String),
     SaveMemory(PathBuf, String),
+    RefreshUsage,
+    /// `/context` an die CLI senden (Aufschlüsselung nach Kategorien).
+    CliContext,
 }
 
 /// Data the dialogs display.
@@ -103,9 +106,13 @@ pub struct ModalData<'a> {
     pub cli_session: Option<&'a str>,
     pub cwd: &'a std::path::Path,
     pub title: &'a str,
+    pub limits: &'a [crate::core::RateLimitInfo],
+    pub cost_usd: f64,
+    pub is_api: bool,
+    /// Tatsächliches Modell (für Kontextgröße).
+    pub actual_model: &'a str,
 }
 
-const CONTEXT_WINDOW: u64 = 200_000;
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
     let p = pal_ui(ui);
@@ -186,23 +193,43 @@ pub fn show(ctx: &egui::Context, modal: &mut Option<Modal>, d: &ModalData) -> Ve
                 }
             }
             Modal::Usage => {
+                ui.label(RichText::new(if d.is_api { t("API-LIMITS", "API LIMITS") } else { t("ABO-LIMITS", "PLAN LIMITS") }).size(12.0).strong().color(p.dim));
+                ui.add_space(4.0);
+                let list = super::usage::sorted(d.limits);
+                if list.is_empty() {
+                    ui.label(RichText::new(t("Noch keine Limit-Daten – sie kommen mit der ersten Antwort.", "No limit data yet – it arrives with the first answer.")).size(12.5).color(p.dim));
+                } else {
+                    for l in &list { super::usage::bar_row(ui, l); }
+                    if let Some(l) = list.iter().max_by_key(|l| l.seen_at) { ui.label(RichText::new(super::usage::age_text(l)).size(11.0).color(p.dim)); }
+                }
+                if ui.small_button(t("Aktualisieren", "Refresh")).clicked() { out.push(ModalAction::RefreshUsage); }
+                ui.add_space(12.0);
+                ui.label(RichText::new(t("DIESE SESSION", "THIS SESSION")).size(12.0).strong().color(p.dim));
+                ui.add_space(4.0);
                 egui::Grid::new("usage").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                    kv(ui, t("Eingabe-Tokens", "Input tokens"), &i18n::tokens(d.tokens_in));
-                    kv(ui, t("Ausgabe-Tokens", "Output tokens"), &i18n::tokens(d.tokens_out));
                     kv(ui, t("Antworten", "Turns"), &d.turns.to_string());
-                    kv(ui, t("Diese Session", "This session"), &i18n::tokens(d.tokens_in + d.tokens_out));
+                    kv(ui, t("Eingabe-Tokens (inkl. Cache)", "Input tokens (incl. cache)"), &i18n::tokens(d.tokens_in));
+                    kv(ui, t("Ausgabe-Tokens", "Output tokens"), &i18n::tokens(d.tokens_out));
+                    if d.is_api || d.cost_usd > 0.0 { kv(ui, t("Kosten (geschätzt)", "Cost (estimated)"), &format!("$ {:.3}", d.cost_usd)); }
                     kv(ui, t("Alle Sessions", "All sessions"), &i18n::tokens(d.total_tokens));
                 });
                 ui.add_space(8.0);
-                ui.label(RichText::new(t("Eingabe-Tokens enthalten Cache-Lesezugriffe; mit dem Abo (CLI) fallen keine Extrakosten an.", "Input tokens include cache reads; with a plan (CLI) there is no extra cost.")).size(12.0).color(p.dim));
+                ui.label(RichText::new(if d.is_api { t("API-Modus: Abrechnung pro Token.", "API mode: billed per token.") } else { t("Mit dem Abo (CLI) fallen keine Extrakosten an; es zählen die Limits oben.", "With a plan (CLI) there is no extra cost; the limits above apply.") }).size(12.0).color(p.dim));
             }
             Modal::Context => {
-                let frac = d.last_context as f32 / CONTEXT_WINDOW as f32;
-                ui.label(format!("{} / {} Tokens  ({:.0} %)", i18n::tokens(d.last_context), i18n::tokens(CONTEXT_WINDOW), frac * 100.0));
+                let win = super::input::context_window(if d.actual_model.is_empty() { d.model } else { d.actual_model }, d.last_context);
+                let frac = d.last_context as f32 / win as f32;
+                ui.label(format!("{} / {} Tokens  ({:.0} %)", i18n::tokens(d.last_context), i18n::tokens(win), frac * 100.0));
                 ui.add_space(6.0);
                 bar(ui, frac);
                 ui.add_space(8.0);
+                let auto = if win >= 1_000_000 { t("Automatisches Zusammenfassen ab ca. 400k Tokens (einstellbar mit /autocompact).", "Auto-compact starts around 400k tokens (adjust with /autocompact).") } else { t("Automatisches Zusammenfassen kurz vor vollem Fenster.", "Auto-compact runs shortly before the window is full.") };
+                ui.label(RichText::new(auto).size(12.0).color(p.dim));
                 ui.label(RichText::new(t("Wird es voll, hilft /compact (CLI) oder /clear.", "When it fills up, use /compact (CLI) or /clear.")).size(12.0).color(p.dim));
+                if !d.is_api {
+                    ui.add_space(6.0);
+                    if ui.button(t("Aufschlüsselung von der CLI holen (/context)", "Get breakdown from the CLI (/context)")).on_hover_text(t("System-Prompt, Tools, MCP, Memory, Nachrichten – erscheint im Chat", "System prompt, tools, MCP, memory, messages – shown in the chat")).clicked() { out.push(ModalAction::CliContext); close = true; }
+                }
             }
             Modal::Status => {
                 egui::Grid::new("status").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
@@ -356,3 +383,4 @@ mod tests {
 }
 
 // change 001 - commands.rs: Slash-Befehle mit Beschreibung und eigenen Dialogen (Hilfe, Modell, Berechtigungen, Nutzung, Kontext, Status, Doctor, Resume, CLAUDE.md, MCP, Agents)
+// change 002 - Nutzung mit Abo-Limits und Reset-Zeiten, Kosten im API-Modus, Kontextfenster je Modell, Modi aus settings_view

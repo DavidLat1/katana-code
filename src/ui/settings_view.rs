@@ -21,6 +21,7 @@ pub enum SettingsAction {
     Changed,
     CheckGh,
     OpenDataDir,
+    RefreshUsage,
 }
 
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -165,6 +166,20 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 if !st.status.is_empty() { ui.label(RichText::new(&st.status).size(12.0).color(p.dim)); }
             });
 
+            section(ui, t("NUTZUNG", "USAGE"), |ui| {
+                let list = crate::ui::usage::sorted(&s.limits_cache);
+                if list.is_empty() {
+                    ui.label(RichText::new(t("Noch keine Daten. Die Limits deines Abos erscheinen nach der ersten Antwort über die Claude CLI.", "No data yet. Your plan limits appear after the first answer via the Claude CLI.")).size(12.5).color(p.dim));
+                } else {
+                    for l in &list { crate::ui::usage::bar_row(ui, l); }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(t("Aktualisieren", "Refresh")).clicked() { a.push(SettingsAction::RefreshUsage); }
+                    ui.hyperlink_to(t("Abo-Seite auf claude.ai ↗", "Plan page on claude.ai ↗"), "https://claude.ai/settings/usage");
+                    if let Some(l) = list.iter().max_by_key(|l| l.seen_at) { ui.label(RichText::new(crate::ui::usage::age_text(l)).size(11.0).color(p.dim)); }
+                });
+            });
+
             section(ui, "GITHUB", |ui| {
                 row(ui, "GitHub CLI (gh)", st.gh_info.as_deref().unwrap_or(t("Für Repo-Erstellung und Pull Requests", "For repo creation and pull requests")), |ui| {
                     if ui.button(t("Status prüfen", "Check status")).clicked() { a.push(SettingsAction::CheckGh); }
@@ -207,3 +222,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 001 - Einstellungsansicht
 // change 002 - Komplett neu: Karten-Layout, Sprache Deutsch/Englisch, Standard-Verbindung, Modell, Berechtigungen, Tastenkuerzel, Ueber
 // change 003 - Spalte auf ganze Pixel
+// change 004 - Modi Manuell Edits Plan Auto Ohne-Rueckfrage mit Beschreibung und Symbol, Karte Nutzung mit Limit-Balken

@@ -65,7 +65,8 @@ pub struct SidebarInput<'a> {
     pub project: Option<&'a Path>,
     pub recent: &'a [PathBuf],
     pub maximized: bool,
-    pub total_tokens: u64,
+    /// Abo-Limits (Nutzungsring im Footer).
+    pub limits: &'a [crate::core::RateLimitInfo],
 }
 
 /// Clickable full-width row with an icon painter and a label.
@@ -127,11 +128,20 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
             st.view = View::Git;
             actions.push(SidebarAction::SwitchView(View::Git));
         }
+        // Nutzungsring + „5 h: 42 % · Woche: 18 %“ (Klick öffnet alle Limits)
+        {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+            if resp.hovered() { ui.painter().rect_filled(rect, 8, p.card); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            let f = super::usage::worst(inp.limits).map(super::usage::util).unwrap_or(0.0);
+            super::usage::paint_ring(ui.painter(), pos2(rect.min.x + 18.0, rect.center().y), 7.0, 2.2, f, p.card_hover, super::usage::color(p, f));
+            let txt = super::usage::compact_text(inp.limits).unwrap_or_else(|| t("Nutzung: noch keine Daten", "Usage: no data yet").into());
+            ui.painter().text(pos2(rect.min.x + 38.0, rect.center().y), Align2::LEFT_CENTER, txt, FontId::proportional(12.0), p.dim);
+            let tip = super::usage::sorted(inp.limits).iter().map(|l| format!("{}: {}", super::usage::kind_label(&l.kind), super::usage::reset_text(l))).collect::<Vec<_>>().join("\n");
+            let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
+            egui::Popup::menu(&resp).width(300.0).show(|ui| super::usage::popover(ui, inp.limits));
+        }
         let r = nav_row(ui, Icon::Gear, t("Einstellungen", "Settings"), st.view == View::Settings, false);
-        // usage badge on the right of the settings row
-        let usage = format!("{} {}", i18n::tokens(inp.total_tokens), t("Tokens", "tokens"));
-        ui.painter().text(pos2(r.rect.max.x - 10.0, r.rect.center().y), Align2::RIGHT_CENTER, usage, FontId::proportional(11.5), p.dim);
-        if r.on_hover_text(t("Einstellungen (Strg+,) – Tokens gesamt über alle Sessions", "Settings (Ctrl+,) – total tokens across all sessions")).clicked() {
+        if r.on_hover_text(t("Einstellungen (Strg+,)", "Settings (Ctrl+,)")).clicked() {
             st.view = View::Settings;
             actions.push(SidebarAction::SwitchView(View::Settings));
         }
@@ -336,3 +346,4 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
 // change 002 - Neu: Ampel-Punkte oben links, Chat/Code-Umschalter, Projektwahl, Such-Dropdown mit Tastatur, Footer immer sichtbar, Tokens statt Dollar
 // change 003 - Vektor-Icons fuer Navigation, Umschalter, Suche und Projektwahl
 // change 004 - Sessionsuche: Enter und Pfeiltasten werden vor dem Textfeld abgefangen - Enter oeffnet den Treffer
+// change 005 - Footer: Nutzungsring mit 5-h- und Wochenlimit statt Token-Summe, Popover mit allen Limits

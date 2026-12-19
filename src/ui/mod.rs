@@ -10,4 +10,5 @@ pub mod i18n;
 pub mod icons;
 pub mod commands;
 pub mod toast;
+pub mod usage;
 pub mod win_fix;

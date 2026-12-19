@@ -491,6 +491,15 @@ fn render_block(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, b: &Block, ke
             }
         }
         Block::Tool { name, input, output, is_error, .. } => tool_card(ui, st, idx, name, input, output.as_deref(), *is_error, live_last),
+        Block::Error(e) if is_limit_error(e) => {
+            // Limit statt roter Fehlerbox: ruhiger Hinweis mit Erklärung
+            egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.yellow)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(tr("Nutzungslimit erreicht", "Usage limit reached")).strong().color(p.yellow));
+                ui.label(RichText::new(e.as_str()).size(12.5).color(p.dim));
+                ui.label(RichText::new(tr("Die Reset-Zeit siehst du am Nutzungsring unten links oder mit /usage.", "See the reset time at the usage ring or with /usage.")).size(12.0).color(p.dim));
+            });
+        }
         Block::Error(e) => {
             egui::Frame::new().fill(p.red_bg).stroke(Stroke::new(1.0, p.red)).corner_radius(10).inner_margin(12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -540,6 +549,12 @@ fn markdown(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, text: &str, key: 
         }
         ui.add_space(6.0);
     }
+}
+
+/// Fehlertext der CLI/API bei erreichtem Nutzungslimit?
+pub fn is_limit_error(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.contains("usage limit") || l.contains("limit reached") || l.contains("rate_limit") || l.contains("rate limit") || l.contains("limit will reset")
 }
 
 pub fn tool_summary(name: &str, input: &serde_json::Value) -> String {
@@ -673,3 +688,4 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 003 - Chat-Spalte auf ganze Pixel - Fix fuer unscharfen Text im Fenstermodus
 // change 004 - Button zum neuesten Beitrag springen wenn hochgescrollt
 // change 005 - Begruessung mit echter lokaler Uhrzeit
+// change 006 - Limit-Fehler als ruhiger Hinweis statt roter Fehlerbox
