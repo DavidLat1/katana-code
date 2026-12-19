@@ -1,5 +1,6 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod backend;
+mod providers;
 mod core;
 mod git;
 mod store;
@@ -419,14 +420,30 @@ impl App {
 
     fn start_backend(&mut self, idx: usize) -> Result<(), String> {
         let repaint: RepaintFn = { let c = self.ctx.clone(); Arc::new(move || c.request_repaint()) };
+        let custom_url = self.settings.custom_provider_url.clone();
         let l = &mut self.live[idx];
         let mut cfg = l.rec.cfg.clone();
         if cfg.resume_id.is_none() { cfg.resume_id = l.rec.cli_session_id.clone(); }
-        let h = match cfg.backend {
+        // API-Anbieter haben keinen eigenen Verlauf: bisherige Blöcke mitgeben (auch nach einem Anbieterwechsel)
+        if cfg.backend.is_api() && cfg.seed.is_empty() { cfg.seed = backend::api::history_from_blocks(&l.rec.blocks); }
+        let h = match cfg.backend.clone() {
             BackendKind::Cli => backend::cli::spawn(cfg, l.tx.clone(), repaint, self.rt.handle()),
             BackendKind::Api => {
                 let key = settings::get_api_key().ok_or("Kein API-Key gespeichert – bitte unter Einstellungen hinterlegen.")?;
                 backend::api::spawn(cfg, key, l.tx.clone(), repaint, self.rt.handle())
+            }
+            BackendKind::OpenAi { provider } => {
+                let provider = provider.clone();
+                let name = providers::name(&provider).to_string();
+                let key = providers::key(&provider);
+                let needs_key = providers::get(&provider).is_some_and(|p| p.auth == providers::Auth::Key && p.id != providers::CUSTOM);
+                if needs_key && key.is_none() {
+                    return Err(format!("{} {name} {}", crate::ui::i18n::t("Kein API-Key für", "No API key for"), crate::ui::i18n::t("– bitte unter Einstellungen → Anbieter hinterlegen.", "– please add it under Settings → Providers.")));
+                }
+                let base = providers::base_url(&provider, &custom_url);
+                if base.is_empty() { return Err(crate::ui::i18n::t("Eigener Anbieter: keine Basis-URL eingetragen (Einstellungen → Anbieter).", "Custom provider: no base URL set (Settings → Providers).").into()); }
+                if cfg.model.trim().is_empty() || cfg.model == "default" { return Err(crate::ui::i18n::t("Bitte zuerst ein Modell wählen.", "Please choose a model first.").into()); }
+                backend::api::spawn_openai(cfg, backend::openai::Wire { provider, base, key }, l.tx.clone(), repaint, self.rt.handle())
             }
         };
         l.handle = Some(h);
@@ -501,6 +518,9 @@ impl App {
             l.rec.cli_session_id = None;
         } else if l.rec.cfg.backend == BackendKind::Cli && uuid.is_some() && l.rec.cli_session_id.is_some() {
             l.rec.cfg.resume_at = uuid;
+        } else if l.rec.cfg.backend.is_api() {
+            // der Verlauf geht beim Start als seed mit
+            l.rec.cli_session_id = None;
         } else {
             l.rec.cli_session_id = None;
             prompt = format!("{}\n\n{}", transcript(&earlier), text);
@@ -1516,7 +1536,7 @@ impl eframe::App for App {
                 model: &l.rec.cfg.model, perm: &l.rec.cfg.permission_mode, backend: settings_view::backend_label(&l.rec.cfg.backend),
                 tokens_in: l.rec.tokens_in, tokens_out: l.rec.tokens_out, turns: l.rec.turns, last_context: l.rec.last_context,
                 total_tokens, sessions: &items, session_id: &l.rec.id, cli_session: l.rec.cli_session_id.as_deref(), cwd: &l.rec.cfg.cwd, title: &l.rec.title,
-                limits: &self.settings.limits_cache, cost_usd: l.rec.total_cost_usd, is_api: l.rec.cfg.backend == BackendKind::Api, actual_model: &l.actual_model, plan: self.settings.plan.as_deref(),
+                limits: &self.settings.limits_cache, cost_usd: l.rec.total_cost_usd, is_api: l.rec.cfg.backend.is_api(), actual_model: &l.actual_model, plan: self.settings.plan.as_deref(),
             };
             let acts = commands::show(ui.ctx(), &mut self.modal, &data);
             for a in acts {
@@ -1605,3 +1625,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 027 - Automatische Titel: nach der ersten Antwort schreibt Haiku einen kurzen Titel, manuelle Titel bleiben unberuehrt
 // change 028 - Tastenkuerzel ueber die eigene Belegung, ruhen waehrend der Aufnahme in den Einstellungen
 // change 029 - Tabs: offene Sessions als Tabs, Wechsel passt Modus und Projekt an, Schliessen speichert und beendet den Prozess, Strg+Tab und Strg+W
+// change 030 - Andere Anbieter: OpenAI-kompatible Sessions starten, Verlauf als seed beim Start und beim Bearbeiten

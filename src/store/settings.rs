@@ -60,6 +60,10 @@ pub struct Settings {
     pub auto_titles: bool,
     /// Eigene Tastenkürzel: Aktions-ID → Kombination ("" = aus). Fehlende IDs nutzen die Standardbelegung.
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Basis-URL des eigenen OpenAI-kompatiblen Anbieters.
+    pub custom_provider_url: String,
+    /// Zwischengespeicherte Modelllisten je Anbieter.
+    pub provider_models: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -94,6 +98,8 @@ impl Default for Settings {
             plan: None,
             auto_titles: true,
             keybindings: Default::default(),
+            custom_provider_url: String::new(),
+            provider_models: Default::default(),
         }
     }
 }
@@ -240,3 +246,4 @@ mod tests {
 // change 009 - Abo-Art merken
 // change 010 - Einstellung auto_titles
 // change 011 - keybindings fuer frei belegbare Tastenkuerzel
+// change 012 - eigene Anbieter-URL und Modell-Cache je Anbieter

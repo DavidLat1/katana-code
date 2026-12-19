@@ -97,7 +97,11 @@ pub fn perm_icon(m: &PermissionMode) -> &'static str {
 pub const PERM_MODES: [PermissionMode; 5] = [PermissionMode::Default, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::Auto, PermissionMode::BypassPermissions];
 
 pub fn backend_label(b: &BackendKind) -> &'static str {
-    match b { BackendKind::Cli => t("Claude Abo (CLI)", "Claude plan (CLI)"), BackendKind::Api => t("API-Key", "API key") }
+    match b {
+        BackendKind::Cli => t("Claude Abo (CLI)", "Claude plan (CLI)"),
+        BackendKind::Api => t("API-Key", "API key"),
+        BackendKind::OpenAi { provider } => crate::providers::get(provider).filter(|p| p.id != crate::providers::CUSTOM).map_or(t("Eigener Anbieter", "Custom provider"), |p| p.name),
+    }
 }
 
 pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<SettingsAction> {

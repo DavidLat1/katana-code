@@ -13,6 +13,13 @@ pub enum BackendKind {
     Cli,
     /// Direkte Anthropic Messages API mit API-Key (eigener Agent-Loop + Tools).
     Api,
+    /// OpenAI-kompatibler Anbieter (OpenRouter, OpenAI, Groq, Gemini, Ollama …) mit demselben Agent-Loop.
+    OpenAi { provider: String },
+}
+
+impl BackendKind {
+    /// Läuft der eigene Agent-Loop (API-Key-Anbieter)?
+    pub fn is_api(&self) -> bool { matches!(self, BackendKind::Api | BackendKind::OpenAi { .. }) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -128,11 +135,14 @@ pub struct SessionConfig {
     /// Zusaetzliche Ordner (CLI `--add-dir`).
     #[serde(default)]
     pub extra_dirs: Vec<PathBuf>,
+    /// Bisheriger Verlauf für API-Anbieter (Anthropic-Format), damit ein Wechsel den Kontext behält. Nur beim Start.
+    #[serde(default, skip)]
+    pub seed: Vec<serde_json::Value>,
 }
 
 impl SessionConfig {
     pub fn new(backend: BackendKind, model: String, cwd: PathBuf, permission_mode: PermissionMode) -> Self {
-        SessionConfig { backend, model, cwd, permission_mode, system_prompt_append: None, resume_id: None, resume_at: None, chat_only: false, effort: None, disallowed_tools: vec![], extra_dirs: vec![] }
+        SessionConfig { backend, model, cwd, permission_mode, system_prompt_append: None, resume_id: None, resume_at: None, chat_only: false, effort: None, disallowed_tools: vec![], extra_dirs: vec![], seed: vec![] }
     }
 }
 
@@ -245,3 +255,4 @@ pub struct SessionRecord {
 // change 002 - Control-Protokoll: PermissionMode Auto und DontAsk, RateLimitInfo, ModelInfo, CommandInfo, PermissionReply, neue UiEvents und BackendCmds
 // change 003 - resume_at fuer Bearbeiten ab einer Nachricht, MessageUuid-Event, turn_uuids im SessionRecord
 // change 004 - Turn-Statistik im SessionRecord, unbenutzten Typ entfernt
+// change 005 - BackendKind::OpenAi fuer andere Anbieter, seed-Verlauf fuer Anbieterwechsel
