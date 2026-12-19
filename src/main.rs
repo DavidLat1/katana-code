@@ -19,6 +19,7 @@ fn main() -> eframe::Result {
         .with_inner_size([s.window_width.max(900.0), s.window_height.max(600.0)])
         .with_min_inner_size([760.0, 520.0])
         .with_decorations(false)
+        .with_icon(Arc::new(egui::IconData { rgba: ui::tray::icon_rgba(64), width: 64, height: 64 }))
         .with_maximized(s.maximized)
         .with_title("Katana Code");
     if let (Some(x), Some(y)) = (s.window_x, s.window_y) {
@@ -121,6 +122,11 @@ struct App {
     git: git_panel::GitViewState,
     /// Rechte Seitenleiste (Änderungen, Dateien) und schneller Git-Stand.
     panel: ui::side_panel::PanelState,
+    palette: ui::palette::PaletteState,
+    /// Benachrichtigungen, die gezeigt werden, wenn das Fenster im Hintergrund ist.
+    notices: Vec<(String, String)>,
+    /// Zuletzt angewendetes Hell/Dunkel (für Theme „System“).
+    last_dark: bool,
     quick: Option<ui::side_panel::QuickGit>,
     quick_repo: bool,
     quick_at: Option<std::time::Instant>,
@@ -156,7 +162,7 @@ impl App {
         cc.egui_ctx.options_mut(|o| { o.quit_shortcuts.clear(); o.zoom_with_keyboard = false; });
         crate::ui::win_fix::install(cc);
         backend::cli::set_cli_path(settings.claude_cli_path.clone());
-        theme::apply(&cc.egui_ctx, settings.theme == settings::Theme::Dark, settings.font_size);
+        theme::apply(&cc.egui_ctx, dark_for(settings.theme, &cc.egui_ctx), settings.font_size);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
         let (git_tx, git_rx) = channel();
         let (cmd_tx, cmd_rx) = channel();
@@ -164,7 +170,7 @@ impl App {
             rt, store: Store::open_default(), live: vec![], active: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), git: git_panel::GitViewState { repo_public: false, ..Default::default() },
-            panel: Default::default(), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
+            panel: Default::default(), palette: Default::default(), notices: vec![], last_dark: dark_for(settings.theme, &cc.egui_ctx), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
             git_tx, git_rx, ctx: cc.egui_ctx.clone(), last_save: std::time::Instant::now(), settings, settings_dirty: false,
             index: vec![], index_dirty: true, cli_index: Default::default(), cli_scan: None, cli_cache: vec![], modal: None, notify: false, last_title: String::new(), toasts: Default::default(), cmd_tx, cmd_rx,
             last_usage_query: std::time::Instant::now(),
@@ -175,6 +181,8 @@ impl App {
         app.switch_context();
         app
     }
+
+    fn is_dark(&self) -> bool { dark_for(self.settings.theme, &self.ctx) }
 
     fn cwd(&self) -> PathBuf {
         self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.cfg.cwd.clone())
@@ -590,8 +598,8 @@ impl App {
             }
             "/config" | "/settings" => self.side.view = sidebar::View::Settings,
             "/theme" => {
-                self.settings.theme = if self.settings.theme == settings::Theme::Dark { settings::Theme::Light } else { settings::Theme::Dark };
-                theme::apply(&ctx, self.settings.theme == settings::Theme::Dark, self.settings.font_size);
+                self.settings.theme = if self.is_dark() { settings::Theme::Light } else { settings::Theme::Dark };
+                theme::apply(&ctx, self.is_dark(), self.settings.font_size);
                 self.chat.reset(); self.settings_dirty = true;
             }
             "/language" => {
@@ -661,6 +669,7 @@ impl App {
         let mut limits: Vec<RateLimitInfo> = vec![];
         let mut restart: Vec<usize> = vec![];
         let mut infos: Vec<String> = vec![];
+        let mut notices: Vec<(String, String)> = vec![];
         let mut new_models: Option<Vec<ModelInfo>> = None;
         for (li, l) in self.live.iter_mut().enumerate() {
             let Some(rx) = &l.rx else { continue };
@@ -699,9 +708,14 @@ impl App {
                             if let Block::Tool { id: tid, output: o, is_error: e, .. } = b { if *tid == id { *o = Some(output); *e = is_error; break; } }
                         }
                     }
-                    UiEvent::PermissionRequest { id, tool, input } => l.perms.push_back(chat::PermissionView { id, tool, input }),
+                    UiEvent::PermissionRequest { id, tool, input } => {
+                        notices.push((sidebar::display_title(&l.rec.title).to_string(), format!("{} {tool}", crate::ui::i18n::t("Claude wartet auf deine Freigabe:", "Claude needs your approval:"))));
+                        l.perms.push_back(chat::PermissionView { id, tool, input });
+                    }
                     UiEvent::MessageUuid(u) => l.last_uuid = Some(u),
                     UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, .. } => {
+                        let last = l.rec.blocks.iter().rev().find_map(|b| if let Block::Assistant(a) = b { Some(a.as_str()) } else { None }).unwrap_or("");
+                        notices.push((format!("✓ {}", sidebar::display_title(&l.rec.title)), ui::tray::short(last, 120)));
                         if let Some(u) = l.last_uuid.take() {
                             let n = l.rec.blocks.len();
                             l.rec.turn_uuids.retain(|(k, _)| *k != n);
@@ -722,6 +736,7 @@ impl App {
             }
         }
         if notify { self.notify = true; self.quick_at = None; }
+        self.notices.extend(notices);
         // Warteschlange: nächste Nachricht senden, sobald der Turn fertig ist
         let ready: Vec<usize> = self.live.iter().enumerate().filter(|(_, l)| !l.running && !l.queue.is_empty() && l.perms.is_empty()).map(|(i, _)| i).collect();
         for i in ready {
@@ -939,6 +954,10 @@ impl eframe::App for App {
             ]
         });
         if k_panel { self.panel.open = !self.panel.open; if self.panel.open { self.quick_at = None; } }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)) { self.palette.toggle(); }
+        // Theme „System“ folgt Windows: bei Wechsel neu anwenden
+        let dark = self.is_dark();
+        if dark != self.last_dark { self.last_dark = dark; theme::apply(ui.ctx(), dark, self.settings.font_size); self.chat.reset(); }
         self.poll_quick_git();
         if k_model || k_effort { self.input.open_model = true; }
         if k_mode { self.input.open_mode = true; }
@@ -1027,7 +1046,7 @@ impl eframe::App for App {
         if k_git { self.settings.code_mode = true; self.side.view = sidebar::View::Git; self.refresh_git(); }
         if k_zin || k_zout || k_z0 {
             self.settings.font_size = if k_z0 { 14.0 } else { (self.settings.font_size + if k_zin { 1.0 } else { -1.0 }).clamp(11.0, 22.0) };
-            theme::apply(ui.ctx(), self.settings.theme == settings::Theme::Dark, self.settings.font_size);
+            theme::apply(ui.ctx(), self.is_dark(), self.settings.font_size);
             self.settings_dirty = true;
         }
         if self.active.map_or(true, |i| i >= self.live.len()) { self.active = None; self.switch_context(); }
@@ -1044,6 +1063,48 @@ impl eframe::App for App {
             self.set_perm(idx, next);
         }
         if k_esc { self.stop(idx); }
+        if let Some(cmd) = ui::palette::show(ui.ctx(), &mut self.palette) {
+            use ui::palette::Cmd as C;
+            match cmd {
+                C::NewSession => self.new_session(),
+                C::OpenFolder => self.pick_project(),
+                C::Search => { self.settings.sidebar_open = true; self.side.focus_search = true; }
+                C::Settings => self.side.view = sidebar::View::Settings,
+                C::Git => { self.settings.code_mode = true; self.side.view = sidebar::View::Git; self.refresh_git(); }
+                C::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
+                C::Changes | C::Files => {
+                    self.side.view = sidebar::View::Chat;
+                    self.panel.open = true; self.quick_at = None;
+                    self.panel.tab = if cmd == C::Files { ui::side_panel::Tab::Files } else { ui::side_panel::Tab::Changes };
+                }
+                C::Model => { self.side.view = sidebar::View::Chat; self.input.open_model = true; }
+                C::Mode => { self.side.view = sidebar::View::Chat; self.input.open_mode = true; }
+                C::Usage => self.modal = Some(commands::Modal::Usage),
+                C::Context => self.modal = Some(commands::Modal::Context),
+                C::Help => self.modal = Some(commands::Modal::Help),
+                C::Stop => self.stop(idx),
+                C::ThemeSystem | C::ThemeLight | C::ThemeDark => {
+                    self.settings.theme = match cmd { C::ThemeLight => settings::Theme::Light, C::ThemeDark => settings::Theme::Dark, _ => settings::Theme::System };
+                    self.settings_dirty = true;
+                }
+                C::LangDe | C::LangEn => {
+                    self.settings.language = if cmd == C::LangEn { settings::Language::En } else { settings::Language::De };
+                    crate::ui::i18n::set_english(cmd == C::LangEn);
+                    self.chat.reset(); self.settings_dirty = true;
+                }
+                C::ZoomIn | C::ZoomOut | C::ZoomReset => {
+                    self.settings.font_size = match cmd { C::ZoomReset => 14.0, C::ZoomIn => (self.settings.font_size + 1.0).min(22.0), _ => (self.settings.font_size - 1.0).max(11.0) };
+                    theme::apply(ui.ctx(), self.is_dark(), self.settings.font_size);
+                    self.settings_dirty = true;
+                }
+                C::ToggleNotifications => {
+                    self.settings.notifications = !self.settings.notifications;
+                    self.settings_dirty = true;
+                    let msg = if self.settings.notifications { t("Benachrichtigungen an", "Notifications on") } else { t("Benachrichtigungen aus", "Notifications off") };
+                    self.toasts.info(ui.ctx(), msg);
+                }
+            }
+        }
 
         // ---- Main area ----
         let mut input_actions = vec![];
@@ -1179,7 +1240,8 @@ impl eframe::App for App {
                 settings_view::SettingsAction::DeleteApiKey => { let _ = settings::delete_api_key(); self.set_view.has_key = Some(false); }
                 settings_view::SettingsAction::Changed => {
                     crate::ui::i18n::set_english(self.settings.language == settings::Language::En);
-                    theme::apply(ui.ctx(), self.settings.theme == settings::Theme::Dark, self.settings.font_size);
+                    theme::apply(ui.ctx(), self.is_dark(), self.settings.font_size);
+                    if !self.settings.tray_icon { ui::tray::remove(); }
                     self.chat.reset();
                     self.settings_dirty = true;
                 }
@@ -1235,11 +1297,25 @@ impl eframe::App for App {
         // ---- Window title + taskbar attention ----
         let wt = format!("{} – Katana Code", title);
         if wt != self.last_title { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(wt.clone())); self.last_title = wt; }
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
         if self.notify {
             self.notify = false;
-            if !ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)) {
+            if !focused {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             }
+        }
+        // Windows-Benachrichtigung nur, wenn das Fenster im Hintergrund ist
+        for (title, body) in std::mem::take(&mut self.notices) {
+            if !focused && self.settings.notifications { ui::tray::notify(&title, &body); }
+        }
+        // Tray-Status: arbeitet / wartet auf dich / bereit
+        if self.settings.tray_icon {
+            let running = self.live.iter().filter(|l| l.running).count();
+            let waiting = self.live.iter().filter(|l| !l.perms.is_empty()).count();
+            let tip = if waiting > 0 { format!("Katana Code – {}", t("wartet auf dich", "waiting for you")) }
+                else if running > 0 { format!("Katana Code – {} ({running})", t("Claude arbeitet", "Claude is working")) }
+                else { format!("Katana Code – {}", t("bereit", "ready")) };
+            ui::tray::set_status(&tip);
         }
 
         // ---- Dialogs of slash commands ----
@@ -1277,6 +1353,16 @@ impl eframe::App for App {
             if !l.rec.blocks.is_empty() { let _ = self.store.save(&l.rec); }
         }
         let _ = self.settings.save();
+        ui::tray::remove();
+    }
+}
+
+/// Hell oder dunkel für die gewählte Einstellung (System folgt Windows).
+fn dark_for(th: settings::Theme, ctx: &egui::Context) -> bool {
+    match th {
+        settings::Theme::Dark => true,
+        settings::Theme::Light => false,
+        settings::Theme::System => ctx.system_theme().map_or(true, |t| t == egui::Theme::Dark),
     }
 }
 
@@ -1324,3 +1410,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 021 - Bilder anhaengen per Dialog, Ziehen und Strg+V, Nachricht bearbeiten und Retry setzen die CLI per resume-session-at und fork-session an der richtigen Stelle neu an
 // change 022 - Sidebar: Anheften und Archivieren werden in den Einstellungen gespeichert
 // change 023 - rechte Seitenleiste mit Aenderungen und Dateibaum, Branch und Aenderungsanzahl unter dem Composer, Strg+Shift+D
+// change 024 - Tray-Symbol mit Status, Windows-Benachrichtigungen, Befehlspalette Strg+Shift+P, Design wie Windows, App-Symbol

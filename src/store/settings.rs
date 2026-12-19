@@ -9,7 +9,7 @@ const KEYRING_SERVICE: &str = "KatanaCode";
 const KEYRING_USER: &str = "anthropic-api-key";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum Theme { Dark, Light }
+pub enum Theme { Dark, Light, System }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum Language { #[default] De, En }
@@ -48,6 +48,10 @@ pub struct Settings {
     pub pinned_sessions: Vec<String>,
     /// Archivierte Sessions (aus der Liste ausgeblendet, im Archiv sichtbar).
     pub archived_sessions: Vec<String>,
+    /// Windows-Benachrichtigung, wenn Claude fertig ist oder fragt (Fenster im Hintergrund).
+    pub notifications: bool,
+    /// Tray-Symbol mit Status.
+    pub tray_icon: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +80,8 @@ impl Default for Settings {
             default_effort: None,
             pinned_sessions: Vec::new(),
             archived_sessions: Vec::new(),
+            notifications: true,
+            tray_icon: true,
         }
     }
 }
@@ -217,3 +223,4 @@ mod tests {
 // change 004 - Sprache und Seitenleisten-Modus Chat oder Code
 // change 005 - Cache fuer Limits und Modelle, ausgeblendete CLI-Sessions, Standard-Denkaufwand
 // change 006 - angeheftete und archivierte Sessions
+// change 007 - Theme System, Benachrichtigungen und Tray-Symbol schaltbar

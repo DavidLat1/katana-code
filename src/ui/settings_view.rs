@@ -113,7 +113,16 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                     let mut ch = false;
                     ch |= ui.selectable_value(&mut s.theme, Theme::Light, t("Hell", "Light")).changed();
                     ch |= ui.selectable_value(&mut s.theme, Theme::Dark, t("Dunkel", "Dark")).changed();
+                    ch |= ui.selectable_value(&mut s.theme, Theme::System, t("Wie Windows", "System")).changed();
                     if ch { a.push(SettingsAction::Changed); }
+                });
+                ui.separator();
+                row(ui, t("Benachrichtigungen", "Notifications"), t("Wenn Claude fertig ist oder fragt und das Fenster im Hintergrund ist", "When Claude is done or asks and the window is in the background"), |ui| {
+                    if ui.checkbox(&mut s.notifications, "").changed() { a.push(SettingsAction::Changed); }
+                });
+                ui.separator();
+                row(ui, t("Tray-Symbol", "Tray icon"), t("Status im Infobereich: arbeitet, wartet auf dich, bereit", "Status in the notification area: working, waiting for you, ready"), |ui| {
+                    if ui.checkbox(&mut s.tray_icon, "").changed() { a.push(SettingsAction::Changed); }
                 });
                 ui.separator();
                 row(ui, t("Schriftgröße", "Font size"), t("Auch mit Strg + / Strg − / Strg 0", "Also Ctrl + / Ctrl − / Ctrl 0"), |ui| {
@@ -234,3 +243,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 003 - Spalte auf ganze Pixel
 // change 004 - Modi Manuell Edits Plan Auto Ohne-Rueckfrage mit Beschreibung und Symbol, Karte Nutzung mit Limit-Balken
 // change 005 - Modell-Auswahl mit Anzeigenamen aus der CLI, Standard-Denkaufwand
+// change 006 - Design wie Windows, Schalter fuer Benachrichtigungen und Tray-Symbol

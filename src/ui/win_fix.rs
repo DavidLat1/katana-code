@@ -16,6 +16,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
     let Ok(h) = cc.window_handle() else { return };
     let RawWindowHandle::Win32(w) = h.as_raw() else { return };
     let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    super::tray::set_hwnd(hwnd);
     unsafe {
         if SetWindowSubclass(hwnd, Some(subclass_proc), 0x4b41_5441, 0) != 0 {
             // recompute the client area with the new rule
@@ -47,8 +48,22 @@ unsafe extern "system" fn subclass_proc(
     if msg == WM_NCCALCSIZE && wparam != 0 && unsafe { IsZoomed(hwnd) } == 0 {
         return 0;
     }
+    // Tray-Symbol oder Benachrichtigung angeklickt: Fenster nach vorn holen
+    if msg == super::tray::MSG {
+        use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, WM_LBUTTONUP};
+        let ev = (lparam & 0xFFFF) as u32;
+        if ev == WM_LBUTTONUP || ev == NIN_BALLOONUSERCLICK {
+            unsafe {
+                ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+                SetForegroundWindow(hwnd);
+            }
+        }
+        return 0;
+    }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 // change 001 - WM_NCCALCSIZE selbst beantworten - Fix fuer unscharfes Bild im Fenstermodus (winit 1px-Schatten-Hack)
 // change 002 - abgerundete Fensterecken unter Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE)
+// change 003 - Fensterhandle fuer das Tray-Symbol, Klick auf Tray oder Benachrichtigung holt das Fenster nach vorn
