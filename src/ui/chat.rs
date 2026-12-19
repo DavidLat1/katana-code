@@ -16,9 +16,11 @@ pub struct PermissionView {
     pub input: serde_json::Value,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum ChatAction {
     Permission { id: String, allow: bool },
+    /// Erweiterte Antwort (Begründung, geänderter Input, „nicht mehr fragen“) und ggf. neuer Modus danach.
+    Reply(crate::core::PermissionReply, Option<crate::core::PermissionMode>),
     /// Send this text (suggestion chip).
     Suggest(String),
     /// Re-send the last user message.
@@ -220,11 +222,26 @@ pub struct ChatState {
     streaming_since: Option<f64>,
     /// Scroll offset to apply on the next frame (jump-to-bottom button).
     jump_to: Option<f32>,
+    /// Zustand der offenen Rückfrage-Karte.
+    card: CardState,
+}
+
+/// Eingaben auf der Rückfrage-Karte (Feedback-Text, gewählte Optionen).
+#[derive(Default)]
+pub struct CardState {
+    id: String,
+    feedback: String,
+    show_feedback: bool,
+    pub feedback_focused: bool,
+    /// AskUserQuestion: je Frage die gewählten Optionen und ein Freitext.
+    picks: HashMap<usize, Vec<usize>>,
+    other: HashMap<usize, String>,
+    plan_md: Option<(usize, Vec<Node>)>,
 }
 
 impl Default for ChatState {
     fn default() -> Self {
-        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None, jump_to: None }
+        Self { heights: Vec::new(), extra_h: 0.0, open: HashMap::new(), md: HashMap::new(), last_w: 0.0, font_size: 15.0, session_key: String::new(), chat_only: false, streaming_since: None, jump_to: None, card: CardState::default() }
     }
 }
 
@@ -313,7 +330,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut ChatState, blocks: &[Block], streaming: 
                 let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
                 child.set_width(col_w);
                 if let Some(pv) = perm {
-                    permission_card(&mut child, pv, &mut actions);
+                    if st.card.id != pv.id { st.card = CardState { id: pv.id.clone(), ..Default::default() }; }
+                    let fs = st.font_size;
+                    permission_card(&mut child, &mut st.card, pv, fs, &mut actions);
                 } else {
                     working_indicator(&mut child, st.streaming_since);
                 }
@@ -405,7 +424,70 @@ fn empty_state(ui: &mut egui::Ui, st: &ChatState, actions: &mut Vec<ChatAction>)
     });
 }
 
-fn permission_card(ui: &mut egui::Ui, pv: &PermissionView, actions: &mut Vec<ChatAction>) {
+fn reply(id: &str, allow: bool) -> crate::core::PermissionReply {
+    crate::core::PermissionReply { id: id.to_string(), allow, ..Default::default() }
+}
+
+/// Tastatur für die offene Karte (vor dem Composer abfragen): 1/2/3, Enter = Ja, Esc = Nein.
+/// `composer_empty`: nur dann gehören Ziffern und Enter der Karte.
+pub fn permission_keys(ctx: &egui::Context, st: &mut ChatState, pv: &PermissionView, composer_empty: bool) -> Option<ChatAction> {
+    use egui::{Key, Modifiers};
+    if st.card.id != pv.id || st.card.feedback_focused { return None; }
+    let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    if esc {
+        return Some(match pv.tool.as_str() {
+            "ExitPlanMode" => ChatAction::Reply(crate::core::PermissionReply { message: Some("The user wants to keep planning.".into()), ..reply(&pv.id, false) }, None),
+            _ => ChatAction::Reply(reply(&pv.id, false), None),
+        });
+    }
+    if !composer_empty || pv.tool == "AskUserQuestion" { return None; }
+    let (k1, k2, k3, enter) = ctx.input_mut(|i| (
+        i.consume_key(Modifiers::NONE, Key::Num1), i.consume_key(Modifiers::NONE, Key::Num2),
+        i.consume_key(Modifiers::NONE, Key::Num3), i.consume_key(Modifiers::NONE, Key::Enter)));
+    match pv.tool.as_str() {
+        "ExitPlanMode" => {
+            if k1 || enter { return Some(ChatAction::Reply(reply(&pv.id, true), Some(crate::core::PermissionMode::AcceptEdits))); }
+            if k2 { return Some(ChatAction::Reply(reply(&pv.id, true), Some(crate::core::PermissionMode::Default))); }
+            if k3 { st.card.show_feedback = true; }
+        }
+        _ => {
+            if k1 || enter { return Some(ChatAction::Reply(reply(&pv.id, true), None)); }
+            if k2 { return Some(ChatAction::Reply(crate::core::PermissionReply { remember: true, ..reply(&pv.id, true) }, None)); }
+            if k3 { st.card.show_feedback = true; }
+        }
+    }
+    None
+}
+
+/// Nummerierte Auswahlzeile der Karte.
+fn card_option(ui: &mut egui::Ui, n: usize, label: &str, primary: bool) -> bool {
+    let p = pal_ui(ui);
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    let fill = if primary && r.hovered() { p.accent_hover } else if primary { p.accent } else if r.hovered() { p.card_hover } else { p.bg };
+    ui.painter().rect_filled(rect, 8, fill);
+    if !primary { ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, p.border), egui::StrokeKind::Inside); }
+    let col = if primary { p.accent_text } else { p.text };
+    ui.painter().text(rect.min + Vec2::new(12.0, 16.0), egui::Align2::LEFT_CENTER, format!("{n}"), FontId::monospace(12.5), col.gamma_multiply(0.7));
+    ui.painter().text(rect.min + Vec2::new(32.0, 16.0), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), col);
+    if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    ui.add_space(4.0);
+    r.clicked()
+}
+
+/// Feedback-Zeile („Nein, und Claude sagen, was anders gemacht werden soll“).
+fn feedback_box(ui: &mut egui::Ui, cs: &mut CardState, hint: &str) -> bool {
+    let r = ui.add(egui::TextEdit::multiline(&mut cs.feedback).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY));
+    if cs.show_feedback && !cs.feedback_focused && cs.feedback.is_empty() { r.request_focus(); }
+    cs.feedback_focused = r.has_focus();
+    let send = r.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+    ui.horizontal(|ui| {
+        let b = theme::primary_button(ui, tr("Senden", "Send")).clicked();
+        ui.label(RichText::new(tr("Strg+Enter", "Ctrl+Enter")).size(11.0).color(pal_ui(ui).dim));
+        b
+    }).inner || send
+}
+
+fn permission_card(ui: &mut egui::Ui, cs: &mut CardState, pv: &PermissionView, fs: f32, actions: &mut Vec<ChatAction>) {
     let p = pal_ui(ui);
     egui::Frame::new()
         .fill(p.card)
@@ -414,20 +496,149 @@ fn permission_card(ui: &mut egui::Ui, pv: &PermissionView, actions: &mut Vec<Cha
         .inner_margin(14)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("{} {}", tr("Claude möchte ausführen:", "Claude wants to run:"), pv.tool)).strong().color(p.accent));
-            let summary = tool_summary(&pv.tool, &pv.input);
+            match pv.tool.as_str() {
+                "ExitPlanMode" => plan_card(ui, cs, pv, fs, actions),
+                "AskUserQuestion" => question_card(ui, cs, pv, actions),
+                _ => tool_permission_card(ui, cs, pv, fs, actions),
+            }
+        });
+}
+
+/// Plan bestätigen: gerendertes Markdown + drei Antworten.
+fn plan_card(ui: &mut egui::Ui, cs: &mut CardState, pv: &PermissionView, fs: f32, actions: &mut Vec<ChatAction>) {
+    let p = pal_ui(ui);
+    ui.label(RichText::new(tr("Claude hat einen Plan erstellt", "Claude has a plan")).strong().color(p.accent));
+    ui.add_space(6.0);
+    let plan = pv.input.get("plan").and_then(|v| v.as_str()).unwrap_or("");
+    if cs.plan_md.as_ref().map_or(true, |(l, _)| *l != plan.len()) { cs.plan_md = Some((plan.len(), parse_md(plan, p, fs))); }
+    egui::Frame::new().fill(p.bg).corner_radius(8).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+            if let Some((_, nodes)) = &cs.plan_md { render_nodes(ui, nodes, p); }
+        });
+    });
+    ui.add_space(8.0);
+    ui.label(RichText::new(tr("Möchtest du fortfahren?", "Would you like to proceed?")).color(p.dim));
+    ui.add_space(4.0);
+    if card_option(ui, 1, tr("Ja, Edits automatisch annehmen", "Yes, and auto-accept edits"), true) {
+        actions.push(ChatAction::Reply(reply(&pv.id, true), Some(crate::core::PermissionMode::AcceptEdits)));
+    }
+    if card_option(ui, 2, tr("Ja, jede Änderung bestätigen", "Yes, and manually approve edits"), false) {
+        actions.push(ChatAction::Reply(reply(&pv.id, true), Some(crate::core::PermissionMode::Default)));
+    }
+    if card_option(ui, 3, tr("Nein, weiter planen", "No, keep planning"), false) { cs.show_feedback = !cs.show_feedback; }
+    if cs.show_feedback && feedback_box(ui, cs, tr("Was soll Claude am Plan ändern?", "What should Claude change in the plan?")) {
+        let msg = if cs.feedback.trim().is_empty() { "The user wants to keep planning.".to_string() } else { cs.feedback.trim().to_string() };
+        actions.push(ChatAction::Reply(crate::core::PermissionReply { message: Some(msg), ..reply(&pv.id, false) }, None));
+    }
+    ui.label(RichText::new(tr("1 / 2 / 3 wählen · Esc weiter planen", "1 / 2 / 3 to choose · Esc keep planning")).size(11.0).color(p.dim));
+}
+
+/// AskUserQuestion: Frage(n) mit Options-Buttons und „Andere …“.
+fn question_card(ui: &mut egui::Ui, cs: &mut CardState, pv: &PermissionView, actions: &mut Vec<ChatAction>) {
+    let p = pal_ui(ui);
+    let qs = pv.input.get("questions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    ui.label(RichText::new(tr("Claude hat eine Frage", "Claude has a question")).strong().color(p.accent));
+    for (qi, q) in qs.iter().enumerate() {
+        ui.add_space(8.0);
+        let header = q.get("header").and_then(|v| v.as_str()).unwrap_or("");
+        if !header.is_empty() { ui.label(RichText::new(header).size(11.5).color(p.dim)); }
+        ui.label(RichText::new(q.get("question").and_then(|v| v.as_str()).unwrap_or("")).strong());
+        let multi = q.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false);
+        let opts = q.get("options").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for (oi, o) in opts.iter().enumerate() {
+            let label = o.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = o.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let picked = cs.picks.get(&qi).is_some_and(|v| v.contains(&oi));
+            let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if desc.is_empty() { 30.0 } else { 44.0 }), Sense::click());
+            ui.painter().rect_filled(rect, 8, if picked { p.card_hover } else if r.hovered() { p.bg } else { Color32::TRANSPARENT });
+            ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, if picked { p.accent } else { p.border }), egui::StrokeKind::Inside);
+            let mark = if multi { if picked { "☑" } else { "☐" } } else if picked { "◉" } else { "○" };
+            ui.painter().text(rect.min + Vec2::new(12.0, 15.0), egui::Align2::LEFT_CENTER, format!("{mark}  {label}"), FontId::proportional(13.5), p.text);
+            if !desc.is_empty() { ui.painter().text(rect.min + Vec2::new(32.0, 32.0), egui::Align2::LEFT_CENTER, desc, FontId::proportional(11.5), p.dim); }
+            if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if r.clicked() {
+                let e = cs.picks.entry(qi).or_default();
+                if multi { if picked { e.retain(|x| *x != oi); } else { e.push(oi); } } else { *e = vec![oi]; }
+                cs.other.remove(&qi);
+            }
+            ui.add_space(3.0);
+        }
+        let other = cs.other.entry(qi).or_default();
+        let r = ui.add(egui::TextEdit::singleline(other).hint_text(tr("Andere Antwort …", "Other …")).desired_width(f32::INFINITY));
+        if r.changed() && !other.is_empty() && !multi { cs.picks.remove(&qi); }
+        cs.feedback_focused = r.has_focus();
+    }
+    ui.add_space(8.0);
+    let complete = qs.iter().enumerate().all(|(qi, _)| cs.picks.get(&qi).is_some_and(|v| !v.is_empty()) || cs.other.get(&qi).is_some_and(|s| !s.trim().is_empty()));
+    ui.horizontal(|ui| {
+        if ui.add_enabled(complete, egui::Button::new(RichText::new(tr("Antworten", "Submit")).color(p.accent_text)).fill(p.accent).corner_radius(8)).clicked() {
+            let mut answers = serde_json::Map::new();
+            for (qi, q) in qs.iter().enumerate() {
+                let opts = q.get("options").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let mut parts: Vec<String> = cs.picks.get(&qi).map(|v| v.iter().filter_map(|i| opts.get(*i)).filter_map(|o| o.get("label").and_then(|l| l.as_str()).map(String::from)).collect()).unwrap_or_default();
+                if let Some(o) = cs.other.get(&qi).filter(|s| !s.trim().is_empty()) { parts.push(o.trim().to_string()); }
+                answers.insert(q.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string(), serde_json::Value::String(parts.join(", ")));
+            }
+            let mut input = pv.input.clone();
+            input["answers"] = serde_json::Value::Object(answers);
+            actions.push(ChatAction::Reply(crate::core::PermissionReply { updated_input: Some(input), ..reply(&pv.id, true) }, None));
+        }
+        if ui.button(tr("Überspringen", "Skip")).clicked() {
+            actions.push(ChatAction::Reply(crate::core::PermissionReply { message: Some("The user skipped the question.".into()), ..reply(&pv.id, false) }, None));
+        }
+    });
+}
+
+/// Normale Berechtigung: Zusammenfassung, Diff-Vorschau, drei Antworten.
+fn tool_permission_card(ui: &mut egui::Ui, cs: &mut CardState, pv: &PermissionView, fs: f32, actions: &mut Vec<ChatAction>) {
+    let p = pal_ui(ui);
+    let verb = match pv.tool.as_str() {
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => tr("Claude möchte diese Datei ändern:", "Claude wants to edit:"),
+        "Bash" => tr("Claude möchte diesen Befehl ausführen:", "Claude wants to run this command:"),
+        "WebFetch" | "WebSearch" => tr("Claude möchte im Web nachsehen:", "Claude wants to use the web:"),
+        _ => tr("Claude möchte ausführen:", "Claude wants to run:"),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(verb).strong().color(p.accent));
+        ui.label(RichText::new(&pv.tool).monospace().color(p.dim));
+    });
+    let summary = tool_summary(&pv.tool, &pv.input);
+    let g = |k: &str| pv.input.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    match pv.tool.as_str() {
+        "Edit" => { code_line(ui, p, &summary); diff_view(ui, p, g("old_string"), g("new_string"), fs); }
+        "Write" => { code_line(ui, p, &summary); diff_view(ui, p, "", g("content"), fs); }
+        "MultiEdit" => {
+            code_line(ui, p, &summary);
+            if let Some(arr) = pv.input.get("edits").and_then(|v| v.as_array()) {
+                for e in arr.iter().take(10) { diff_view(ui, p, e.get("old_string").and_then(|v| v.as_str()).unwrap_or(""), e.get("new_string").and_then(|v| v.as_str()).unwrap_or(""), fs); }
+            }
+        }
+        _ => {
             let text = if summary.is_empty() { serde_json::to_string_pretty(&pv.input).unwrap_or_default() } else { summary };
             let (t, _) = truncate_lines(&text, 12, 1500);
-            code_frame(ui, p, |ui| { ui.label(RichText::new(t).monospace()); });
-            ui.horizontal(|ui| {
-                if theme::primary_button(ui, tr("Erlauben", "Allow")).clicked() {
-                    actions.push(ChatAction::Permission { id: pv.id.clone(), allow: true });
-                }
-                if ui.button(tr("Ablehnen", "Deny")).clicked() {
-                    actions.push(ChatAction::Permission { id: pv.id.clone(), allow: false });
-                }
-            });
-        });
+            code_frame(ui, p, |ui| { ui.add(egui::Label::new(RichText::new(t).monospace()).wrap()); });
+            let desc = g("description");
+            if !desc.is_empty() { ui.label(RichText::new(desc).size(12.0).color(p.dim)); }
+        }
+    }
+    ui.add_space(8.0);
+    if card_option(ui, 1, tr("Ja", "Yes"), true) { actions.push(ChatAction::Reply(reply(&pv.id, true), None)); }
+    let again = match pv.tool.as_str() {
+        "Edit" | "MultiEdit" | "Write" => tr("Ja, und in dieser Session bei Edits nicht mehr fragen", "Yes, and don't ask again for edits this session"),
+        _ => tr("Ja, und für diese Session nicht mehr fragen", "Yes, and don't ask again this session"),
+    };
+    if card_option(ui, 2, again, false) { actions.push(ChatAction::Reply(crate::core::PermissionReply { remember: true, ..reply(&pv.id, true) }, None)); }
+    if card_option(ui, 3, tr("Nein, und Claude sagen, was anders gemacht werden soll", "No, and tell Claude what to do differently"), false) { cs.show_feedback = !cs.show_feedback; }
+    if cs.show_feedback && feedback_box(ui, cs, tr("Was soll Claude stattdessen tun?", "What should Claude do instead?")) {
+        actions.push(ChatAction::Reply(crate::core::PermissionReply { message: Some(cs.feedback.trim().to_string()), ..reply(&pv.id, false) }, None));
+    }
+    ui.label(RichText::new(tr("1 / 2 / 3 wählen · Enter = Ja · Esc = Nein", "1 / 2 / 3 to choose · Enter = yes · Esc = no")).size(11.0).color(p.dim));
+}
+
+fn code_line(ui: &mut egui::Ui, p: &Palette, s: &str) {
+    ui.label(RichText::new(s).monospace().size(12.5).color(p.text));
+    ui.add_space(4.0);
 }
 
 fn code_frame(ui: &mut egui::Ui, p: &Palette, f: impl FnOnce(&mut egui::Ui)) {
@@ -516,7 +727,11 @@ fn markdown(ui: &mut egui::Ui, st: &mut ChatState, idx: usize, text: &str, key: 
         st.md.insert(idx, MdEntry { len: text.len(), key, nodes });
     }
     let entry = &st.md[&idx];
-    for (n, node) in entry.nodes.iter().enumerate() {
+    render_nodes(ui, &entry.nodes, p);
+}
+
+fn render_nodes(ui: &mut egui::Ui, nodes: &[Node], p: &Palette) {
+    for (n, node) in nodes.iter().enumerate() {
         match node {
             Node::Text(job) => { ui.add(egui::Label::new(WidgetText::LayoutJob(job.clone())).wrap()); }
             Node::Quote(job) => {
@@ -689,3 +904,4 @@ fn diff_view(ui: &mut egui::Ui, p: &Palette, old: &str, new: &str, fs: f32) {
 // change 004 - Button zum neuesten Beitrag springen wenn hochgescrollt
 // change 005 - Begruessung mit echter lokaler Uhrzeit
 // change 006 - Limit-Fehler als ruhiger Hinweis statt roter Fehlerbox
+// change 007 - Plan-Bestaetigung mit gerendertem Markdown und drei Antworten, AskUserQuestion mit Options-Buttons und Freitext, Berechtigungskarte mit drei Optionen, Diff-Vorschau und Tastatur

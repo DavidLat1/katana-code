@@ -789,7 +789,8 @@ impl eframe::App for App {
         self.track_window(ui.ctx());
         self.autosave();
         self.refresh_index();
-        let any_running = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.running);
+        // Esc gehört der offenen Rückfrage-Karte (= Nein), sonst stoppt es die Antwort
+        let any_running = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.running && l.perms.is_empty());
         let k = ui.input_mut(|i| {
             let c = egui::Modifiers::COMMAND;
             [
@@ -886,6 +887,13 @@ impl eframe::App for App {
         }
         if self.active.map_or(true, |i| i >= self.live.len()) { self.active = None; self.switch_context(); }
         let idx = self.active.unwrap();
+        let mut card_actions = vec![];
+        if self.side.view == sidebar::View::Chat && self.modal.is_none() {
+            if let Some(pv) = self.live[idx].perms.front().cloned() {
+                self.chat.set_session(&self.live[idx].rec.id);
+                if let Some(a) = chat::permission_keys(ui.ctx(), &mut self.chat, &pv, self.input.text.trim().is_empty()) { card_actions.push(a); }
+            }
+        }
         if k_cycle && !self.live[idx].rec.cfg.chat_only {
             let next = self.live[idx].rec.cfg.permission_mode.next();
             self.set_perm(idx, next);
@@ -924,8 +932,15 @@ impl eframe::App for App {
             }
         });
 
+        chat_actions.extend(card_actions);
         for a in chat_actions {
             match a {
+                chat::ChatAction::Reply(r, mode) => {
+                    let l = &mut self.live[idx];
+                    l.perms.retain(|p| p.id != r.id);
+                    l.send_cmd(BackendCmd::PermissionReplyCmd(r));
+                    if let Some(m) = mode { self.set_perm(idx, m); }
+                }
                 chat::ChatAction::Permission { id, allow } => {
                     let l = &mut self.live[idx]; l.perms.retain(|p| p.id != id);
                     if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::PermissionAnswer { id, allow }); }
@@ -1073,3 +1088,4 @@ impl eframe::App for App {
 // change 016 - CLI-Sessions: lokale Kopie beim Fortsetzen und Umbenennen, Loeschen blendet aus, Speichern alle 10 s waehrend einer Antwort, Retry ersetzt die letzte Antwort, Fehler als Toast
 // change 017 - Nutzungslimits: Sidebar-Ring, Composer-Banner, /usage mit Abo-Limits, Abfrage alle 5 Min und nach jeder Antwort
 // change 018 - Modell- und Modus-Popup im Composer, Strg+Shift+I E M, Shift+Tab rotiert den Modus, /effort, /mode, Plus-Menue mit Anhang und Ordner
+// change 019 - Rueckfrage-Karten: Plan bestaetigen setzt den Modus, AskUserQuestion, drei Optionen mit Tastatur, Esc lehnt ab statt zu stoppen
