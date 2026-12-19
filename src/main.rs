@@ -1028,28 +1028,25 @@ impl eframe::App for App {
         self.refresh_index();
         // Esc gehört der offenen Rückfrage-Karte (= Nein), sonst stoppt es die Antwort
         let any_running = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.running && l.perms.is_empty());
-        let k = ui.input_mut(|i| {
-            let c = egui::Modifiers::COMMAND;
-            [
-                i.consume_key(c, egui::Key::N), i.consume_key(c, egui::Key::Comma), i.consume_key(c, egui::Key::B),
-                i.consume_key(c, egui::Key::O), i.consume_key(c | egui::Modifiers::SHIFT, egui::Key::G), i.consume_key(c, egui::Key::K),
-                i.consume_key(c, egui::Key::Plus) || i.consume_key(c, egui::Key::Equals), i.consume_key(c, egui::Key::Minus),
-                i.consume_key(c, egui::Key::Num0), any_running && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            ]
-        });
-        let [k_new, k_set, k_side, k_open, k_git, k_search, k_zin, k_zout, k_z0, k_esc] = k;
-        // Menüs wie in der Desktop-App: Strg+Shift+I Modell, Strg+Shift+E Denkaufwand, Strg+Shift+M Modus; Shift+Tab rotiert den Modus
+        // Tastenkürzel aus der eigenen Belegung (Einstellungen → Tastenkürzel); während der Aufnahme eines Kürzels ruhen sie
+        let km = ui::keymap::Keymap::new(&self.settings.keybindings);
         let in_chat = self.side.view == sidebar::View::Chat;
-        let [k_model, k_effort, k_mode, k_cycle, k_panel] = ui.input_mut(|i| {
-            let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let capturing = self.set_view.capturing.is_some();
+        let k = ui.input_mut(|i| {
+            use ui::keymap::Action as A;
+            let mut p = |a: A, ok: bool| ok && !capturing && km.pressed(i, a);
+            // Strg+Shift-Kombinationen zuerst, damit Strg+X nicht die Shift-Variante schluckt
             [
-                in_chat && i.consume_key(cs, egui::Key::I), in_chat && i.consume_key(cs, egui::Key::E),
-                in_chat && i.consume_key(cs, egui::Key::M), in_chat && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab),
-                in_chat && i.consume_key(cs, egui::Key::D),
+                p(A::Palette, true), p(A::Git, true), p(A::Model, in_chat), p(A::Effort, in_chat), p(A::Mode, in_chat),
+                p(A::Changes, in_chat), p(A::CycleMode, in_chat), p(A::NewSession, true), p(A::Settings, true),
+                p(A::ToggleSidebar, true), p(A::OpenFolder, true), p(A::Search, true), p(A::ZoomIn, true),
+                p(A::ZoomOut, true), p(A::ZoomReset, true),
+                any_running && !capturing && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
             ]
         });
+        let [k_pal, k_git, k_model, k_effort, k_mode, k_panel, k_cycle, k_new, k_set, k_side, k_open, k_search, k_zin, k_zout, k_z0, k_esc] = k;
         if k_panel { self.panel.open = !self.panel.open; if self.panel.open { self.quick_at = None; } }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)) { self.palette.toggle(); }
+        if k_pal { self.palette.toggle(); }
         // Theme „System“ folgt Windows: bei Wechsel neu anwenden
         let dark = self.is_dark();
         if dark != self.last_dark { self.last_dark = dark; theme::apply(ui.ctx(), dark, self.settings.font_size); self.chat.reset(); }
@@ -1158,7 +1155,7 @@ impl eframe::App for App {
             self.set_perm(idx, next);
         }
         if k_esc { self.stop(idx); }
-        if let Some(cmd) = ui::palette::show(ui.ctx(), &mut self.palette) {
+        if let Some(cmd) = ui::palette::show(ui.ctx(), &mut self.palette, &km) {
             use ui::palette::Cmd as C;
             match cmd {
                 C::NewSession => self.new_session(),
@@ -1552,3 +1549,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 025 - Einrichtungskarte beim ersten Start, CLI-Pfad waehlen und testen, globale CLAUDE.md, Sessions loeschen und CLI-Sessions zurueckholen
 // change 026 - Turn-Statistik unter Antworten, Abo-Art aus der CLI, Fehler von Control-Requests als Hinweis, /thinking, toter Code entfernt
 // change 027 - Automatische Titel: nach der ersten Antwort schreibt Haiku einen kurzen Titel, manuelle Titel bleiben unberuehrt
+// change 028 - Tastenkuerzel ueber die eigene Belegung, ruhen waehrend der Aufnahme in den Einstellungen

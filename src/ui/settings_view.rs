@@ -16,6 +16,8 @@ pub struct SettingsState {
     /// Ergebnis von `claude --version` (None = Prüfung läuft).
     pub cli_version: Option<Result<String, String>>,
     confirm_wipe: bool,
+    /// Aktion, für die gerade ein neues Kürzel aufgenommen wird.
+    pub capturing: Option<crate::ui::keymap::Action>,
 }
 
 pub enum SettingsAction {
@@ -251,23 +253,57 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
             });
 
             section(ui, t("TASTENKÜRZEL", "KEYBOARD SHORTCUTS"), |ui| {
+                use crate::ui::keymap::{self, Action, Keymap};
+                ui.label(RichText::new(t("Auf ein Kürzel klicken und die neue Kombination drücken. Esc bricht ab.", "Click a shortcut and press the new combination. Esc cancels.")).size(12.0).color(p.dim));
+                ui.add_space(6.0);
+                if let Some(cap) = st.capturing {
+                    let (got, esc) = ui.input_mut(|i| (keymap::capture(i), i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
+                    if let Some(c) = got {
+                        let txt = keymap::format(&c, false);
+                        if txt == cap.default_combo() { s.keybindings.remove(cap.id()); } else { s.keybindings.insert(cap.id().into(), txt); }
+                        st.capturing = None;
+                        a.push(SettingsAction::Changed);
+                    } else if esc { st.capturing = None; }
+                }
+                let km = Keymap::new(&s.keybindings);
+                egui::Grid::new("keymap").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+                    for act in Action::ALL {
+                        ui.label(act.label());
+                        let waiting = st.capturing == Some(act);
+                        let txt = if waiting { t("Taste drücken …", "Press keys …").to_string() } else {
+                            let l = km.label(act);
+                            if l.is_empty() { t("— aus —", "— off —").to_string() } else { l }
+                        };
+                        let conflict = !km.conflicts(act).is_empty();
+                        let col = if waiting { p.accent } else if conflict { p.red } else { p.text };
+                        let b = ui.add(egui::Button::new(RichText::new(txt).monospace().color(col)).min_size(egui::vec2(130.0, 24.0)));
+                        if b.clicked() { st.capturing = if waiting { None } else { Some(act) }; }
+                        if conflict {
+                            let names: Vec<&str> = km.conflicts(act).iter().map(|c| c.label()).collect();
+                            b.on_hover_text(format!("{} {}", t("Auch belegt für:", "Also used for:"), names.join(", ")));
+                        }
+                        ui.horizontal(|ui| {
+                            if s.keybindings.contains_key(act.id()) && ui.small_button("↺").on_hover_text(t("Standard wiederherstellen", "Restore default")).clicked() {
+                                s.keybindings.remove(act.id()); a.push(SettingsAction::Changed);
+                            }
+                            if km.combo(act).is_some() && ui.small_button("✕").on_hover_text(t("Kürzel entfernen", "Remove shortcut")).clicked() {
+                                s.keybindings.insert(act.id().into(), String::new()); a.push(SettingsAction::Changed);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                if !s.keybindings.is_empty() && ui.button(t("Alle Kürzel zurücksetzen", "Reset all shortcuts")).clicked() {
+                    s.keybindings.clear(); a.push(SettingsAction::Changed);
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new(t("Feste Kürzel", "Fixed shortcuts")).size(12.0).color(p.dim));
+                ui.add_space(4.0);
                 let keys: &[(&str, &str, &str)] = &[
-                    ("Strg+N", "Neue Session", "New session"),
-                    ("Strg+O", "Projektordner öffnen", "Open project folder"),
-                    ("Strg+K", "Sessions durchsuchen", "Search sessions"),
-                    ("Strg+Shift+P", "Befehlspalette", "Command palette"),
-                    ("Strg+Shift+I", "Modell wählen", "Choose model"),
-                    ("Strg+Shift+E", "Denkaufwand", "Effort"),
-                    ("Strg+Shift+M", "Modus wählen", "Choose mode"),
-                    ("Shift+Tab", "Modus wechseln (Manuell → Edits → Plan → Auto)", "Cycle mode (Manual → Edits → Plan → Auto)"),
-                    ("Strg+Shift+D", "Änderungen und Dateien", "Changes and files"),
-                    ("Strg+B", "Seitenleiste ein/aus", "Toggle sidebar"),
-                    ("Strg+,", "Einstellungen", "Settings"),
-                    ("Strg+Shift+G", "Git", "Git"),
                     ("Strg+V", "Bild aus der Zwischenablage anhängen", "Attach image from clipboard"),
                     ("↑ / ↓", "Frühere Eingaben (leeres Eingabefeld)", "Earlier prompts (empty composer)"),
                     ("1 / 2 / 3", "Antwort auf eine Rückfrage", "Answer a permission request"),
-                    ("Strg + / − / 0", "Schrift größer / kleiner / Standard", "Font bigger / smaller / reset"),
+
                     ("Esc", "Antwort stoppen bzw. Rückfrage ablehnen", "Stop response or deny request"),
                     ("Tab", "Befehl oder @Datei vervollständigen", "Complete command or @file"),
                 ];
@@ -300,3 +336,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 006 - Design wie Windows, Schalter fuer Benachrichtigungen und Tray-Symbol
 // change 007 - CLI-Pfad waehlen und testen, globale CLAUDE.md bearbeiten, Datenschutz-Karte, neue Tastenkuerzel
 // change 008 - Schalter fuer automatische Titel
+// change 009 - Tastenkuerzel frei belegbar: Aufnahme per Klick, Konflikte rot, einzeln oder alle zuruecksetzen

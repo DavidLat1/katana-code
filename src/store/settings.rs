@@ -58,6 +58,8 @@ pub struct Settings {
     pub plan: Option<String>,
     /// Nach der ersten Antwort einen kurzen Titel von Haiku erzeugen lassen.
     pub auto_titles: bool,
+    /// Eigene Tastenkürzel: Aktions-ID → Kombination ("" = aus). Fehlende IDs nutzen die Standardbelegung.
+    pub keybindings: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -91,6 +93,7 @@ impl Default for Settings {
             setup_dismissed: false,
             plan: None,
             auto_titles: true,
+            keybindings: Default::default(),
         }
     }
 }
@@ -236,3 +239,4 @@ mod tests {
 // change 008 - Einrichtungskarte ausblendbar
 // change 009 - Abo-Art merken
 // change 010 - Einstellung auto_titles
+// change 011 - keybindings fuer frei belegbare Tastenkuerzel
