@@ -51,7 +51,8 @@ struct Live {
     tx: Sender<UiEvent>,
     handle: Option<BackendHandle>,
     running: bool,
-    perm: Option<chat::PermissionView>,
+    /// Offene Berechtigungsanfragen (Warteschlange: Claude kann mehrere Tools parallel anfragen).
+    perms: std::collections::VecDeque<chat::PermissionView>,
     slash: Vec<String>,
     dirty: bool,
     /// Befehle der CLI mit Beschreibung (aus `initialize`).
@@ -69,7 +70,7 @@ struct Live {
 impl Live {
     fn new(rec: SessionRecord) -> Live {
         let (tx, rx) = channel();
-        Live { rec, rx: Some(rx), tx, handle: None, running: false, perm: None, slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default() }
+        Live { rec, rx: Some(rx), tx, handle: None, running: false, perms: Default::default(), slash: vec![], dirty: false, commands: vec![], actual_model: String::new(), pending_restart: false, note: None, subs: Default::default() }
     }
     fn send_cmd(&self, c: BackendCmd) -> bool { self.handle.as_ref().is_some_and(|h| h.cmd_tx.send(c).is_ok()) }
 }
@@ -493,10 +494,17 @@ impl App {
         true
     }
 
+    /// Laufende Antwort abbrechen: Turn per interrupt beenden, offene Rückfragen verwerfen.
+    fn stop(&mut self, idx: usize) {
+        let l = &mut self.live[idx];
+        l.send_cmd(BackendCmd::Interrupt);
+        l.running = false; l.perms.clear(); l.note = None; l.dirty = true;
+    }
+
     fn restart(&mut self, idx: usize) {
         let l = &mut self.live[idx];
         if let Some(h) = l.handle.take() { let _ = h.cmd_tx.send(BackendCmd::Shutdown); }
-        l.running = false; l.dirty = true;
+        l.running = false; l.dirty = true; l.perms.clear();
     }
 
     fn poll_backend(&mut self) {
@@ -542,16 +550,16 @@ impl App {
                             if let Block::Tool { id: tid, output: o, is_error: e, .. } = b { if *tid == id { *o = Some(output); *e = is_error; break; } }
                         }
                     }
-                    UiEvent::PermissionRequest { id, tool, input } => l.perm = Some(chat::PermissionView { id, tool, input }),
+                    UiEvent::PermissionRequest { id, tool, input } => l.perms.push_back(chat::PermissionView { id, tool, input }),
                     UiEvent::TurnDone { cost_usd, input_tokens, output_tokens, .. } => {
-                        l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); notify = true; l.note = None;
+                        l.running = false; l.rec.total_cost_usd += cost_usd.unwrap_or(0.0); notify = true; l.note = None; l.perms.clear();
                         l.rec.tokens_in += input_tokens; l.rec.tokens_out += output_tokens; l.rec.turns += 1;
                         if l.rec.last_context == 0 { l.rec.last_context = input_tokens; }
                         if l.pending_restart { l.pending_restart = false; restart.push(li); }
                         else { l.send_cmd(BackendCmd::QueryUsage); }
                     }
                     UiEvent::Error(e) => { l.rec.blocks.push(Block::Error(e)); l.running = false; }
-                    UiEvent::Closed => { l.running = false; l.handle = None; }
+                    UiEvent::Closed => { l.running = false; l.handle = None; l.perms.clear(); }
                 }
             }
         }
@@ -797,7 +805,7 @@ impl eframe::App for App {
         }
         if self.active.map_or(true, |i| i >= self.live.len()) { self.active = None; self.switch_context(); }
         let idx = self.active.unwrap();
-        if k_esc { if let Some(h) = &self.live[idx].handle { let _ = h.cmd_tx.send(BackendCmd::Interrupt); } self.live[idx].running = false; }
+        if k_esc { self.stop(idx); }
 
         // ---- Main area ----
         let mut input_actions = vec![];
@@ -823,7 +831,7 @@ impl eframe::App for App {
                         self.chat.set_session(&l.rec.id);
                         self.chat.font_size = self.settings.font_size;
                         self.chat.chat_only = l.rec.cfg.chat_only;
-                        chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perm.as_ref());
+                        chat_actions = chat::show(ui, &mut self.chat, &l.rec.blocks, l.running, l.perms.front());
                     });
                 }
                 sidebar::View::Git => egui::ScrollArea::vertical().show(ui, |ui| { git_actions = git_panel::show(ui, &mut self.git); }).inner,
@@ -834,7 +842,7 @@ impl eframe::App for App {
         for a in chat_actions {
             match a {
                 chat::ChatAction::Permission { id, allow } => {
-                    let l = &mut self.live[idx]; l.perm = None;
+                    let l = &mut self.live[idx]; l.perms.retain(|p| p.id != id);
                     if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::PermissionAnswer { id, allow }); }
                 }
                 // a suggestion ending in a space is a sentence starter: put it in the composer
@@ -848,7 +856,7 @@ impl eframe::App for App {
         for a in input_actions {
             match a {
                 input::InputAction::Send(tx) => self.send(tx),
-                input::InputAction::Stop => { let l = &mut self.live[idx]; if let Some(h) = &l.handle { let _ = h.cmd_tx.send(BackendCmd::Interrupt); } l.running = false; }
+                input::InputAction::Stop => self.stop(idx),
                 input::InputAction::OpenModel => self.modal = Some(commands::Modal::Model),
                 input::InputAction::OpenPermissions => self.modal = Some(commands::Modal::Permissions),
                 input::InputAction::OpenContext => self.modal = Some(commands::Modal::Context),
@@ -949,3 +957,5 @@ impl eframe::App for App {
 // change 011 - Claude-CLI-Sessions unter Zuletzt (Hintergrund-Scan), Eingabefeld so schmal wie die Chat-Spalte
 // change 013 - Eingabefeld und Seitenleiste auf ganze Pixel
 // change 012 - win_fix installieren - Fenstermodus wieder scharf
+// change 014 - Control-Protokoll: Modell und Modus ohne Neustart, Limits, Kontext, Subagents, Chat-Modus mit gesperrten Schreib-Tools statt Plan, Fehler beim Laden als Toast
+// change 015 - Berechtigungsanfragen als Warteschlange, Stop und Esc verwerfen offene Karten
