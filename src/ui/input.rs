@@ -117,100 +117,235 @@ fn menu_entry(ui: &mut egui::Ui, title: &str, sub: &str, selected: bool, title_c
     r.clicked() && enabled
 }
 
-/// Modell-Menü (Strg+Shift+I): Suche, Modelle mit Beschreibung, weitere Modelle, Denkaufwand, Verbindung.
-fn model_menu(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo, actions: &mut Vec<InputAction>) {
+/// Kopfzeile einer Modellgruppe: Pfeil, Name, rechts Info (aktives Modell oder Anzahl) und optional eine Aktion.
+/// Gibt (offen, Aktion geklickt) zurück. Der Auf/Zu-Zustand bleibt im egui-Speicher.
+fn group_header(ui: &mut egui::Ui, key: &str, title: &str, info_txt: &str, info_active: bool, default_open: bool, force_open: bool, action: Option<&str>) -> (bool, bool) {
     let p = theme::pal_ui(ui);
-    ui.set_min_width(300.0);
+    let id = ui.make_persistent_id(("model_group", key));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let painter = ui.painter();
+    if r.hovered() { painter.rect_filled(rect, 7, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let shown = open || force_open;
+    icons::paint(painter, if shown { Icon::ChevronDown } else { Icon::ChevronRight }, pos2(rect.min.x + 11.0, rect.center().y), 10.0, p.dim);
+    painter.text(pos2(rect.min.x + 24.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(12.5), p.text);
+    let mut right = rect.max.x - 8.0;
+    let mut action_rect = None;
+    if let Some(a) = action {
+        let col = if a == "↻" { p.dim } else { p.accent };
+        let g = painter.layout_no_wrap(a.to_string(), FontId::proportional(11.5), col);
+        let ar = egui::Rect::from_min_size(pos2(right - g.size().x - 6.0, rect.min.y), vec2(g.size().x + 12.0, rect.height()));
+        let hot = r.hover_pos().is_some_and(|pp| ar.contains(pp));
+        painter.galley(pos2(ar.min.x + 6.0, rect.center().y - g.size().y / 2.0), g, if hot { p.text } else { col });
+        right = ar.min.x - 4.0;
+        action_rect = Some(ar);
+    }
+    if !info_txt.is_empty() {
+        let title_w = painter.layout_no_wrap(title.to_string(), FontId::proportional(12.5), p.text).size().x;
+        let max = (((right - rect.min.x - 40.0 - title_w) / 6.0).max(4.0)) as usize;
+        let s: String = if info_txt.chars().count() > max { info_txt.chars().take(max.saturating_sub(1)).collect::<String>() + "…" } else { info_txt.to_string() };
+        painter.text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, s, FontId::proportional(11.5), if info_active { p.accent } else { p.dim });
+    }
+    let mut acted = false;
+    if r.clicked() {
+        if action_rect.zip(r.interact_pointer_pos()).is_some_and(|(ar, pp)| ar.contains(pp)) { acted = true; }
+        else { open = !shown; ui.data_mut(|d| d.insert_temp(id, open)); }
+    }
+    (open || force_open, acted)
+}
+
+/// Farbe einer Denkaufwand-Stufe (0 = Standard grau, danach von kühl nach heiß).
+fn effort_color(p: &theme::Palette, frac: f32, is_default: bool) -> egui::Color32 {
+    if is_default { return p.dim; }
+    let stops = [
+        egui::Color32::from_rgb(0x5B, 0x9B, 0xE6), // blau: schnell
+        egui::Color32::from_rgb(0x4C, 0xC3, 0x8A), // grün: ausgewogen
+        egui::Color32::from_rgb(0xE8, 0xA3, 0x3D), // orange: gründlich
+        egui::Color32::from_rgb(0xE5, 0x5B, 0x4D), // rot: sehr gründlich
+        egui::Color32::from_rgb(0xA7, 0x8B, 0xFA), // violett: maximal
+    ];
+    let f = frac.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+    let i = (f.floor() as usize).min(stops.len() - 2);
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * (f - i as f32)).round() as u8;
+    let (a, b) = (stops[i], stops[i + 1]);
+    egui::Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
+}
+
+/// Kurzbeschreibung einer Stufe.
+fn effort_hint(e: Option<&str>) -> &'static str {
+    match e {
+        None => t("Vom Modell gewählt", "Chosen by the model"),
+        Some("low" | "minimal") => t("Schnell und sparsam", "Fast and light"),
+        Some("medium") => t("Ausgewogen", "Balanced"),
+        Some("high") => t("Gründlicher nachdenken", "Thinks harder"),
+        Some("xhigh") => t("Sehr gründlich", "Very thorough"),
+        Some("max") => t("Maximal – langsamer, mehr Verbrauch", "Maximum – slower, uses more"),
+        _ => "",
+    }
+}
+
+/// Schieberegler für den Denkaufwand: Stufen Standard + Modellstufen, Farbe und Text wandern mit.
+/// Gibt beim Loslassen oder Klicken die neue Stufe zurück (None = Standard).
+fn effort_slider(ui: &mut egui::Ui, levels: &[String], current: Option<&str>) -> Option<Option<String>> {
+    let p = theme::pal_ui(ui);
+    let n = levels.len() + 1; // Stufe 0 = Standard
+    let cur_idx = current.and_then(|c| levels.iter().position(|l| l == c)).map_or(0, |i| i + 1);
+    let id = ui.make_persistent_id("effort_slider");
+    let w = ui.available_width();
+    let (rect, r) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click_and_drag());
+    let track_l = rect.min.x + 12.0;
+    let track_r = rect.max.x - 12.0;
+    let step = (track_r - track_l) / (n - 1).max(1) as f32;
+    let idx_at = |x: f32| (((x - track_l) / step).round() as isize).clamp(0, n as isize - 1) as usize;
+    // Position: beim Ziehen direkt unter dem Zeiger, sonst weich zur gewählten Stufe gleiten
+    let dragging = r.dragged();
+    let pointer_x = r.interact_pointer_pos().map(|pp| pp.x.clamp(track_l, track_r));
+    let target = cur_idx as f32;
+    let anim = ui.ctx().animate_value_with_time(id, target, 0.22);
+    let pos_f = if dragging { pointer_x.map_or(anim, |x| (x - track_l) / step) } else { anim };
+    let shown_idx = if dragging { pointer_x.map_or(cur_idx, idx_at) } else { cur_idx };
+    let frac = if n > 2 { ((pos_f - 1.0) / (n - 2) as f32).clamp(0.0, 1.0) } else { 0.5 };
+    let col = effort_color(p, frac, pos_f < 0.5);
+    let level = if shown_idx == 0 { None } else { Some(levels[shown_idx - 1].as_str()) };
+    let painter = ui.painter();
+    // Kopfzeile: Titel links, Stufe und Beschreibung rechts in der Stufenfarbe
+    let y0 = rect.min.y + 9.0;
+    painter.text(pos2(rect.min.x + 2.0, y0), Align2::LEFT_CENTER, t("Denkaufwand", "Effort"), FontId::proportional(11.5), p.dim);
+    let name = painter.layout_no_wrap(effort_label(level).to_string(), FontId::proportional(13.0), col);
+    let name_w = name.size().x;
+    painter.galley(pos2(rect.max.x - 2.0 - name_w, y0 - name.size().y / 2.0), name, col);
+    painter.text(pos2(rect.max.x - 8.0 - name_w, y0), Align2::RIGHT_CENTER, effort_hint(level), FontId::proportional(11.0), p.dim);
+    // Schiene mit gefülltem Teil bis zum Regler
+    let ty = rect.min.y + 32.0;
+    let knob_x = track_l + pos_f * step;
+    painter.rect_filled(egui::Rect::from_min_max(pos2(track_l, ty - 3.0), pos2(track_r, ty + 3.0)), 3, p.border);
+    if knob_x > track_l + 0.5 {
+        painter.rect_filled(egui::Rect::from_min_max(pos2(track_l, ty - 3.0), pos2(knob_x, ty + 3.0)), 3, col.gamma_multiply(0.85));
+    }
+    for i in 0..n {
+        let x = track_l + i as f32 * step;
+        let passed = x <= knob_x + 0.5;
+        painter.circle_filled(pos2(x, ty), 2.5, if passed { p.input_bg.gamma_multiply(0.9) } else { p.dim.gamma_multiply(0.6) });
+    }
+    // Regler: wächst beim Darüberfahren, leuchtet je höher die Stufe
+    let hot = r.hovered() || dragging;
+    let grow = ui.ctx().animate_bool_with_time(id.with("hot"), hot, 0.12);
+    let rad = 7.5 + 2.0 * grow;
+    if pos_f >= 0.5 { painter.circle_filled(pos2(knob_x, ty), rad + 3.0 + 4.0 * frac, col.gamma_multiply(0.10 + 0.18 * frac)); }
+    painter.circle_filled(pos2(knob_x, ty), rad, col);
+    painter.circle_filled(pos2(knob_x, ty), rad * 0.38, p.input_bg);
+    // Enden beschriften
+    let yl = rect.min.y + 50.0;
+    painter.text(pos2(track_l - 4.0, yl), Align2::LEFT_CENTER, t("Standard", "Default"), FontId::proportional(10.5), p.dim);
+    painter.text(pos2(track_r + 4.0, yl), Align2::RIGHT_CENTER, t("Gründlich", "Thorough"), FontId::proportional(10.5), p.dim);
+    if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    // Auswahl erst beim Loslassen oder Klicken übernehmen (eine Änderung startet die Session neu)
+    let picked = if r.drag_stopped() || r.clicked() { pointer_x.or(r.hover_pos().map(|pp| pp.x)).map(idx_at) } else { None };
+    // Pfeiltasten, solange der Zeiger über dem Regler ist
+    let key = if r.hovered() { ui.input(|i| if i.key_pressed(Key::ArrowLeft) { Some(cur_idx.saturating_sub(1)) } else if i.key_pressed(Key::ArrowRight) { Some((cur_idx + 1).min(n - 1)) } else { None }) } else { None };
+    match picked.or(key) {
+        Some(i) if i != cur_idx => Some(if i == 0 { None } else { Some(levels[i - 1].clone()) }),
+        _ => None,
+    }
+}
+
+/// Modell-Menü (Strg+Shift+I): Suche oben, darunter scrollbare Gruppen je Anbieter, unten Denkaufwand und Verbindung.
+/// `max_h` ist die verfügbare Höhe, damit das Menü nie über den Fensterrand hinausragt.
+fn model_menu(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo, actions: &mut Vec<InputAction>, max_h: f32) {
+    let p = theme::pal_ui(ui);
+    ui.set_min_width(320.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
     let sr = ui.add(egui::TextEdit::singleline(&mut st.model_search).hint_text(t("Modell suchen …", "Search models …")).desired_width(f32::INFINITY));
     if st.model_search.is_empty() && !sr.has_focus() { sr.request_focus(); }
     ui.add_space(4.0);
     let q = st.model_search.to_lowercase();
+    let searching = !q.is_empty();
     let entries = model_entries(info.models);
     let cur = if info.model.is_empty() { "default" } else { info.model };
     let matches = |e: &(String, String, String, bool)| q.is_empty() || e.0.to_lowercase().contains(&q) || e.1.to_lowercase().contains(&q) || e.2.to_lowercase().contains(&q);
     let mut close = false;
     let other = match info.backend { BackendKind::OpenAi { provider } => Some(provider.as_str()), _ => None };
-    let cur = if matches!(info.backend, BackendKind::Cli | BackendKind::Api) { cur } else { "\u{0}" };
-    if !info.providers.is_empty() || !info.agents.is_empty() { ui.label(RichText::new("Claude").size(11.5).color(p.dim)); }
-    for e in entries.iter().filter(|e| !e.3 && matches(e)) {
-        if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
-    }
-    let more: Vec<&(String, String, String, bool)> = entries.iter().filter(|e| e.3 && matches(e)).collect();
-    if !more.is_empty() {
-        let show_more = !q.is_empty();
-        egui::CollapsingHeader::new(RichText::new(t("Weitere Modelle", "More models")).size(12.0).color(p.dim)).default_open(show_more).show(ui, |ui| {
-            for e in more {
-                if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
-            }
-        });
-    }
-    // Abo-CLIs: Standardmodell, bekannte Modelle, frei eingegebenes Modell
-    for ag in info.agents {
-        let (title, key) = match ag { BackendKind::CodexCli => ("ChatGPT · Codex", "codex"), _ => ("Google · Antigravity", "agy") };
-        if !q.is_empty() && !title.to_lowercase().contains(&q) && !info.provider_models.get(key).is_some_and(|v| v.iter().any(|m| m.to_lowercase().contains(&q))) && q.contains(' ') { continue; }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(11.5).color(p.dim));
-            if key == "agy" && ui.add(egui::Button::new(RichText::new("↻").size(11.0).color(p.dim)).frame(false)).on_hover_text(t("Modelle neu laden", "Reload models")).clicked() {
-                actions.push(InputAction::LoadProviderModels(key.into()));
-            }
-        });
-        let on = info.backend == ag;
-        if q.is_empty() && menu_entry(ui, t("Standard", "Default"), t("Modell aus der Konfiguration der CLI", "Model from the CLI configuration"), on && (info.model.is_empty() || info.model == "default"), None, true) {
-            actions.push(InputAction::SetAgentModel(ag.clone(), "default".into())); close = true;
-        }
-        let models = info.provider_models.get(key).map(Vec::as_slice).unwrap_or(&[]);
-        for m in models.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q)).take(if q.is_empty() { 6 } else { 30 }) {
-            if menu_entry(ui, m, "", on && info.model == m.as_str(), None, true) { actions.push(InputAction::SetAgentModel(ag.clone(), m.clone())); close = true; }
-        }
-        if !q.is_empty() && !q.contains(' ') && !models.iter().any(|m| m.to_lowercase() == q) {
-            let label = format!("„{}“ {}", st.model_search.trim(), t("verwenden", "use"));
-            if menu_entry(ui, &label, title, false, Some(p.dim), true) { actions.push(InputAction::SetAgentModel(ag.clone(), st.model_search.trim().to_string())); close = true; }
-        }
-    }
-    // Andere Anbieter: je eine Gruppe mit ihren Modellen
-    for id in info.providers {
-        let name = crate::providers::name(id);
-        let models = info.provider_models.get(id).map(Vec::as_slice).unwrap_or(&[]);
-        let hits: Vec<&String> = models.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q) || name.to_lowercase().contains(&q)).collect();
-        if !q.is_empty() && hits.is_empty() { continue; }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(name).size(11.5).color(p.dim));
-            if ui.add(egui::Button::new(RichText::new("↻").size(11.0).color(p.dim)).frame(false)).on_hover_text(t("Modelle neu laden", "Reload models")).clicked() {
-                actions.push(InputAction::LoadProviderModels(id.clone()));
-            }
-        });
-        if models.is_empty() {
-            if menu_entry(ui, t("Modelle laden …", "Load models …"), "", false, Some(p.accent), true) { actions.push(InputAction::LoadProviderModels(id.clone())); }
-            continue;
-        }
-        let limit = if q.is_empty() { 6 } else { 40 };
-        for m in hits.iter().take(limit) {
-            let sel = other == Some(id.as_str()) && info.model == m.as_str();
-            if menu_entry(ui, short_model(m), if m.contains('/') { m } else { "" }, sel, None, true) {
-                actions.push(InputAction::SetProviderModel(id.clone(), (*m).clone())); close = true;
+    let claude_on = matches!(info.backend, BackendKind::Cli | BackendKind::Api);
+    let cur = if claude_on { cur } else { "\u{0}" };
+    let grouped = !info.providers.is_empty() || !info.agents.is_empty();
+    // Feste Teile: Suche (~36) und Fußbereich (~150) abziehen, Rest scrollt
+    let list_h = (max_h - 210.0).clamp(140.0, 560.0);
+    egui::ScrollArea::vertical().id_salt("model_menu_list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+        // Claude
+        let main: Vec<&(String, String, String, bool)> = entries.iter().filter(|e| !e.3 && matches(e)).collect();
+        let more: Vec<&(String, String, String, bool)> = entries.iter().filter(|e| e.3 && matches(e)).collect();
+        if !main.is_empty() || !more.is_empty() {
+            let active = entries.iter().find(|e| e.0 == cur).map(|e| e.1.clone()).unwrap_or_default();
+            let open = if grouped { group_header(ui, "claude", "Claude", &active, claude_on, true, searching, None).0 } else { true };
+            if open {
+                for e in main {
+                    if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
+                }
+                if !more.is_empty() {
+                    let (open_more, _) = group_header(ui, "claude_more", t("Weitere Modelle", "More models"), &more.len().to_string(), false, false, searching, None);
+                    if open_more {
+                        for e in more {
+                            if menu_entry(ui, &e.1, &e.2, e.0 == cur, None, true) { actions.push(InputAction::SetModel(e.0.clone())); close = true; }
+                        }
+                    }
+                }
             }
         }
-        if hits.len() > limit {
-            ui.label(RichText::new(format!("{} {} – {}", hits.len() - limit, t("weitere", "more"), t("Suche nutzen", "use search"))).size(11.0).color(p.dim));
+        // Abo-CLIs: Standardmodell, bekannte Modelle, frei eingegebenes Modell
+        for ag in info.agents {
+            let (title, key) = match ag { BackendKind::CodexCli => ("ChatGPT · Codex", "codex"), _ => ("Google · Antigravity", "agy") };
+            let models = info.provider_models.get(key).map(Vec::as_slice).unwrap_or(&[]);
+            let on = info.backend == ag;
+            let active = if on { if info.model.is_empty() || info.model == "default" { t("Standard", "Default").to_string() } else { info.model.to_string() } } else if models.is_empty() { String::new() } else { format!("{} {}", models.len(), t("Modelle", "models")) };
+            let reload = if key == "agy" { Some("↻") } else { None };
+            ui.add_space(2.0);
+            let (open, acted) = group_header(ui, key, title, &active, on, on, searching, reload);
+            if acted { actions.push(InputAction::LoadProviderModels(key.into())); }
+            if !open { continue; }
+            if !searching && menu_entry(ui, t("Standard", "Default"), t("Modell aus der Konfiguration der CLI", "Model from the CLI configuration"), on && (info.model.is_empty() || info.model == "default"), None, true) {
+                actions.push(InputAction::SetAgentModel(ag.clone(), "default".into())); close = true;
+            }
+            for m in models.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q)).take(if searching { 30 } else { 8 }) {
+                if menu_entry(ui, m, "", on && info.model == m.as_str(), None, true) { actions.push(InputAction::SetAgentModel(ag.clone(), m.clone())); close = true; }
+            }
+            if searching && !q.contains(' ') && !models.iter().any(|m| m.to_lowercase() == q) {
+                let label = format!("„{}“ {}", st.model_search.trim(), t("verwenden", "use"));
+                if menu_entry(ui, &label, "", false, Some(p.dim), true) { actions.push(InputAction::SetAgentModel(ag.clone(), st.model_search.trim().to_string())); close = true; }
+            }
         }
-    }
+        // Andere Anbieter: je eine Gruppe, ohne geladene Modelle nur die Kopfzeile mit „Modelle laden“
+        for id in info.providers {
+            let name = crate::providers::name(id);
+            let models = info.provider_models.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            let hits: Vec<&String> = models.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q) || name.to_lowercase().contains(&q)).collect();
+            if searching && hits.is_empty() { continue; }
+            let on = other == Some(id.as_str());
+            let active = if on { short_model(info.model).to_string() } else if models.is_empty() { String::new() } else { format!("{} {}", models.len(), t("Modelle", "models")) };
+            let action = if models.is_empty() { t("Modelle laden", "Load models") } else { "↻" };
+            ui.add_space(2.0);
+            let (open, acted) = group_header(ui, id, name, &active, on, on, searching && !models.is_empty(), Some(action));
+            if acted { actions.push(InputAction::LoadProviderModels(id.clone())); }
+            if !open || models.is_empty() { continue; }
+            let limit = if searching { 40 } else { 12 };
+            for m in hits.iter().take(limit) {
+                let sel = on && info.model == m.as_str();
+                if menu_entry(ui, short_model(m), if m.contains('/') { m } else { "" }, sel, None, true) {
+                    actions.push(InputAction::SetProviderModel(id.clone(), (*m).clone())); close = true;
+                }
+            }
+            if hits.len() > limit {
+                ui.label(RichText::new(format!("   {} {} – {}", hits.len() - limit, t("weitere", "more"), t("Suche nutzen", "use search"))).size(11.0).color(p.dim));
+            }
+        }
+    });
     ui.add_space(2.0);
-    if ui.add(egui::Button::new(RichText::new(t("Anbieter hinzufügen …", "Add provider …")).size(12.0).color(p.accent)).frame(false)).clicked() {
+    if ui.add(egui::Button::new(RichText::new(t("+ Anbieter hinzufügen …", "+ Add provider …")).size(12.0).color(p.accent)).frame(false)).clicked() {
         actions.push(InputAction::OpenProviders); close = true;
     }
     ui.separator();
-    ui.label(RichText::new(t("Denkaufwand  (Strg+Shift+E)", "Effort  (Ctrl+Shift+E)")).size(11.5).color(p.dim));
     let levels: Vec<String> = info.models.iter().find(|m| m.value == cur || m.resolved == cur).map(|m| m.effort_levels.clone()).filter(|l| !l.is_empty())
         .unwrap_or_else(|| EFFORTS.iter().map(|e| e.0.to_string()).collect());
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if ui.selectable_label(info.effort.is_none(), t("Standard", "Default")).clicked() { actions.push(InputAction::SetEffort(None)); close = true; }
-        for l in &levels {
-            if ui.selectable_label(info.effort == Some(l.as_str()), effort_label(Some(l))).clicked() { actions.push(InputAction::SetEffort(Some(l.clone()))); close = true; }
-        }
-    });
+    if let Some(e) = effort_slider(ui, &levels, info.effort) { actions.push(InputAction::SetEffort(e)); }
     ui.separator();
     ui.label(RichText::new(t("Verbindung", "Connection")).size(11.5).color(p.dim));
     ui.horizontal(|ui| {
@@ -269,6 +404,8 @@ pub fn model_display_info(info: &InputInfo) -> String {
 
 pub struct InputInfo<'a> {
     pub extra_slash: &'a [String],
+    /// Skills aus Claude CLI und Claude Desktop App.
+    pub skills: &'a [crate::skills::Skill],
     pub running: bool,
     pub model: &'a str,
     pub backend: &'a BackendKind,
@@ -393,15 +530,25 @@ fn suggestions(st: &InputState, info: &InputInfo, ctx: &egui::Context) -> Vec<Su
         for c in COMMANDS {
             if c.name.starts_with(&q) || subseq(c.name, &q) { v.push(Sugg::Cmd { name: c.name.into(), args: c.args, desc: c.desc().into() }); }
         }
+        // Skills (CLI und Desktop App) mit Herkunft und Beschreibung; danach Argument als Aufgabe eintippen
+        for s in info.skills {
+            let n = format!("/{}", s.name);
+            let nl = n.to_lowercase();
+            if commands::find(&nl).is_none() && (nl.starts_with(&q) || subseq(&nl, &q) || s.desc.to_lowercase().contains(q.trim_start_matches('/')) && q.len() > 3) {
+                let desc = if s.desc.is_empty() { format!("Skill · {}", s.source.label()) } else { format!("Skill · {} – {}", s.source.label(), s.desc) };
+                v.push(Sugg::Cmd { name: n, args: t("[Aufgabe]", "[task]"), desc });
+            }
+        }
         for s in info.extra_slash {
             let n = if s.starts_with('/') { s.clone() } else { format!("/{s}") };
-            if commands::find(&n).is_none() && subseq(&n.to_lowercase(), &q) && !v.iter().any(|x| matches!(x, Sugg::Cmd { name, .. } if *name == n)) {
+            let nl = n.to_lowercase();
+            if commands::find(&n).is_none() && subseq(&nl, &q) && !v.iter().any(|x| matches!(x, Sugg::Cmd { name, .. } if name.to_lowercase() == nl)) {
                 v.push(Sugg::Cmd { name: n, args: "", desc: t("Claude CLI Befehl", "Claude CLI command").into() });
             }
         }
         // exact/prefix matches first
-        v.sort_by_key(|s| match s { Sugg::Cmd { name, .. } => if name.starts_with(&q) { 0 } else { 1 }, _ => 2 });
-        v.truncate(9);
+        v.sort_by_key(|s| match s { Sugg::Cmd { name, .. } => if name.to_lowercase().starts_with(&q) { 0 } else { 1 }, _ => 2 });
+        v.truncate(12);
         return v;
     }
     if let Some(q) = at_token(text) {
@@ -487,13 +634,15 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
     let mut run_cmd = false;
     if focused {
         ui.input_mut(|i| {
+            // Shift+Enter bleibt beim Textfeld und fügt eine neue Zeile ein (consume_key ignoriert Shift sonst)
+            let shift = i.modifiers.shift;
             if !sugg.is_empty() {
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) { st.sel = (st.sel + 1) % sugg.len(); }
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) { st.sel = (st.sel + sugg.len() - 1) % sugg.len(); }
                 if i.consume_key(Modifiers::NONE, Key::Tab) { apply = Some(st.sel); }
-                if i.consume_key(Modifiers::NONE, Key::Enter) { apply = Some(st.sel); run_cmd = true; }
+                if !shift && i.consume_key(Modifiers::NONE, Key::Enter) { apply = Some(st.sel); run_cmd = true; }
                 if i.consume_key(Modifiers::NONE, Key::Escape) { st.dismissed = Some(st.text.clone()); }
-            } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+            } else if !shift && i.consume_key(Modifiers::NONE, Key::Enter) {
                 send = true;
             } else if !st.history.is_empty() && (st.text.is_empty() || st.hist_pos.is_some_and(|p| st.history.get(p) == Some(&st.text))) && i.key_pressed(Key::ArrowUp) {
                 i.consume_key(Modifiers::NONE, Key::ArrowUp);
@@ -525,7 +674,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
                         let w = g.size().x;
                         ui.painter().galley(pos2(rect.min.x + 10.0, rect.center().y - g.size().y / 2.0), g, p.accent);
                         if !args.is_empty() { ui.painter().text(pos2(rect.min.x + 16.0 + w, rect.center().y), Align2::LEFT_CENTER, *args, FontId::monospace(12.0), p.dim); }
-                        ui.painter().text(pos2(rect.min.x + 200.0f32.max(w + 90.0), rect.center().y), Align2::LEFT_CENTER, desc, FontId::proportional(12.5), p.dim);
+                        let dx = rect.min.x + 200.0f32.max(w + 90.0);
+                        let max = ((rect.max.x - dx - 8.0) / 6.6).max(8.0) as usize;
+                        let d: String = if desc.chars().count() > max { desc.chars().take(max - 1).collect::<String>() + "…" } else { desc.clone() };
+                        ui.painter().text(pos2(dx, rect.center().y), Align2::LEFT_CENTER, d, FontId::proportional(12.5), p.dim);
+                        if desc.chars().count() > max && r.hovered() { r.clone().on_hover_ui_at_pointer(|ui| { ui.set_max_width(420.0); ui.label(desc.as_str()); }); }
                     }
                     Sugg::File(f) => {
                         icons::paint(ui.painter(), Icon::Folder, pos2(rect.min.x + 18.0, rect.center().y), 13.0, p.dim);
@@ -656,26 +809,21 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            // „+“-Menü: Anhänge, Slash-Befehle, Modus, Ordner
+            // „+“-Menü: Anhänge, Ordner, Slash-Befehle (Modus hat einen eigenen Chip)
             let plus = icons::button(ui, Icon::Plus, 26.0, t("Hinzufügen … (Bilder auch per Strg+V oder Ziehen)", "Add … (images also via Ctrl+V or drag & drop)"));
             egui::Popup::menu(&plus).width(240.0).show(|ui| {
                 if ui.button(t("📎  Datei oder Bild anhängen …", "📎  Attach file or image …")).clicked() { actions.push(InputAction::AttachFile); ui.close(); }
                 if !info.chat_only && ui.button(t("📁  Ordner hinzufügen …", "📁  Add folder …")).clicked() { actions.push(InputAction::AddDir); ui.close(); }
                 if ui.button(t("/  Slash-Befehle", "/  Slash commands")).clicked() { st.text = "/".into(); st.focus_next = true; ui.close(); }
-                if !info.chat_only {
-                    ui.separator();
-                    ui.label(RichText::new(t("Modus", "Mode")).size(11.5).color(p.dim));
-                    for m in super::settings_view::PERM_MODES {
-                        let label = format!("{} {}", super::settings_view::perm_icon(&m), perm_label(&m));
-                        if ui.selectable_label(*info.perm == m, RichText::new(label).color(mode_color(p, &m))).clicked() { actions.push(InputAction::SetMode(m)); ui.close(); }
-                    }
-                }
             });
             // Modell-Chip mit Popup
             let mr = chip(ui, &model_display_info(info), t("Modell, Denkaufwand und Verbindung (Strg+Shift+I)", "Model, effort and connection (Ctrl+Shift+I)"));
             let model_popup = egui::Popup::menu(&mr).width(320.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             if st.open_model { egui::Popup::open_id(ui.ctx(), model_popup.get_id()); st.open_model = false; }
-            model_popup.show(|ui| model_menu(ui, st, info, &mut actions));
+            // Platz bis zum Fensterrand: das Menü öffnet dort, wo mehr Raum ist, und wird nie höher als das Fenster
+            let screen = ui.ctx().content_rect();
+            let space = (mr.rect.min.y - screen.min.y).max(screen.max.y - mr.rect.max.y) - 24.0;
+            model_popup.show(|ui| model_menu(ui, st, info, &mut actions, space));
             // Modus-Chip mit Popup (im Chat-Modus ausgeblendet)
             if !info.chat_only {
                 let label = format!("{} {}", super::settings_view::perm_icon(info.perm), perm_label(info.perm)).trim().to_string();
@@ -805,3 +953,8 @@ mod walk_tests {
 // change 008 - Modell-Menue mit Gruppen fuer andere Anbieter, Modelle laden, Chip mit Anbieter-Kuerzel
 // change 009 - Modell-Menue mit Codex und Antigravity: Standard, bekannte Modelle, eigenes Modell per Suche
 // change 010 - Hinweis unter dem Eingabefeld im Chat-Modus: KI kann Fehler machen
+// change 011 - Modell-Menue uebersichtlicher: aufklappbare Gruppen je Anbieter mit aktivem Modell, scrollbare Liste mit Hoehe bis zum Fensterrand
+// change 012 - Shift+Enter fuegt eine neue Zeile ein statt zu senden
+// change 013 - Denkaufwand als Schieberegler mit wandernder Farbe, Beschreibung und weich gleitendem Regler
+// change 014 - Modus-Auswahl aus dem Plus-Menue entfernt: doppelt zum Modus-Chip
+// change 015 - Skills im Slash-Menue: Claude CLI und Claude Desktop App mit Herkunft und Beschreibung, lange Beschreibungen gekuerzt mit Tooltip

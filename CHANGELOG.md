@@ -7,6 +7,20 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
+### Added
+- Skills in the `/` menu: skills from the Claude CLI (your own, project and plugin skills) and from the Claude desktop app, each with its source and description. Type `/name` followed by the task. The Claude CLI runs its own skills itself; desktop skills and all other models (API, OpenAI-compatible providers, Codex, Antigravity) get the skill instructions with the request, and models that can read files also get the skill folder.
+- Effort slider in the model menu: drag or click from Default to Max, the colour, level name and short description change as you move it. Arrow keys work while the pointer is over it.
+
+### Changed
+- Model menu is easier to scan: each provider is a collapsible group that shows the active model or the number of models. Only Claude and the provider in use start expanded, and searching opens every group with matches.
+- The model menu never extends past the window edge: the model list scrolls while search, effort and connection stay in place.
+- The mode picker was removed from the plus menu, since the mode chip next to the model picker already offers it.
+
+### Fixed
+- `Shift+Enter` inserts a new line instead of sending the message.
+
 ## [0.3.1] - 2026-12-19
 
 ### Changed

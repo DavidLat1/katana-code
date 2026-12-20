@@ -5,6 +5,7 @@ mod core;
 mod git;
 mod store;
 mod ui;
+mod skills;
 
 use crate::core::*;
 use crate::git::{ops, repo};
@@ -126,6 +127,10 @@ struct App {
     settings: Settings,
     store: Store,
     live: Vec<Live>,
+    /// Skills aus Claude CLI und Claude Desktop App, im Hintergrund eingelesen.
+    skills: Vec<skills::Skill>,
+    skills_key: Option<(Option<std::path::PathBuf>, std::time::Instant)>,
+    skills_rx: Option<std::sync::mpsc::Receiver<Vec<skills::Skill>>>,
     active: Option<usize>,
     side: sidebar::SidebarState,
     chat: chat::ChatState,
@@ -190,7 +195,7 @@ impl App {
         let (git_tx, git_rx) = channel();
         let (cmd_tx, cmd_rx) = channel();
         let mut app = App {
-            rt, store: Store::open_default(), live: vec![], active: None,
+            rt, store: Store::open_default(), live: vec![], active: None, skills: vec![], skills_key: None, skills_rx: None,
             side: Default::default(), chat: chat::ChatState::default(), input: Default::default(),
             set_view: Default::default(), provider_ready: vec![], drafts: Default::default(), draft_owner: None, draft_n: 0, agents: vec![], git: git_panel::GitViewState { repo_public: false, ..Default::default() },
             panel: Default::default(), palette: Default::default(), notices: vec![], last_dark: dark_for(settings.theme, &cc.egui_ctx), quick: None, quick_repo: false, quick_at: None, quick_busy: false,
@@ -746,6 +751,25 @@ impl App {
         }
     }
 
+    /// Skills im Hintergrund neu einlesen: beim Start, beim Projektwechsel und alle 2 Minuten.
+    fn refresh_skills(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.skills_rx {
+            match rx.try_recv() {
+                Ok(v) => { self.skills = v; self.skills_rx = None; }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => self.skills_rx = None,
+            }
+        }
+        let cwd = self.active.and_then(|i| self.live.get(i)).filter(|l| !l.rec.cfg.chat_only).map(|l| l.rec.cfg.cwd.clone());
+        let stale = match &self.skills_key { None => true, Some((c, at)) => *c != cwd || at.elapsed() > std::time::Duration::from_secs(120) };
+        if !stale { return; }
+        self.skills_key = Some((cwd.clone(), std::time::Instant::now()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.skills_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || { let _ = tx.send(skills::scan(cwd.as_deref())); ctx.request_repaint(); });
+    }
+
     /// Local slash commands. Returns false if the text should go to the backend unchanged.
     fn run_command(&mut self, idx: usize, name: &str, args: &str, raw: &str) -> bool {
         use crate::ui::i18n::t;
@@ -837,7 +861,18 @@ impl App {
                 self.send_raw(idx, raw.to_string(), pr, vec![]);
             }
             _ => {
-                if is_cli { return false; } // custom CLI commands (skills, plugins) are handled by claude itself
+                // Skills: the Claude CLI runs its own skills; desktop skills and other models get the SKILL.md in the prompt
+                let skill = skills::find(&self.skills, name).cloned();
+                let bare = name.trim_start_matches('/');
+                let cli_knows = self.live[idx].slash.iter().any(|s| s.trim_start_matches('/').eq_ignore_ascii_case(bare));
+                if is_cli && (cli_knows || skill.as_ref().is_some_and(|s| s.source.is_cli())) { return false; }
+                if let Some(s) = skill {
+                    let file_access = matches!(self.live[idx].rec.cfg.backend, BackendKind::Cli | BackendKind::CodexCli | BackendKind::Antigravity);
+                    let pr = skills::prompt(&s, args, file_access);
+                    self.send_raw(idx, raw.to_string(), pr, vec![]);
+                    return true;
+                }
+                if is_cli { return false; } // other custom CLI commands (plugins) are handled by claude itself
                 self.toasts.error(&ctx, format!("{}: {name}  –  /help", t("Unbekannter Befehl", "Unknown command")));
             }
         }
@@ -1256,6 +1291,7 @@ impl eframe::App for App {
         self.track_window(ui.ctx());
         self.autosave();
         self.refresh_index();
+        self.refresh_skills(ui.ctx());
         self.swap_draft();
         // Esc gehört der offenen Rückfrage-Karte (= Nein), sonst stoppt es die Antwort
         let any_running = self.active.and_then(|i| self.live.get(i)).map_or(false, |l| l.running && l.perms.is_empty());
@@ -1479,7 +1515,7 @@ impl eframe::App for App {
                             });
                     }
                     egui::Panel::bottom("input").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(0, 6))).resizable(false).show_separator_line(false).show(ui, |ui| {
-                        let info = input::InputInfo { extra_slash: &l.slash, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks), editing: l.editing.is_some(),
+                        let info = input::InputInfo { extra_slash: &l.slash, skills: &self.skills, running: l.running, model: &l.rec.cfg.model, backend: &l.rec.cfg.backend, perm: &l.rec.cfg.permission_mode, cwd: &l.rec.cfg.cwd, context: l.rec.last_context, chat_only: l.rec.cfg.chat_only, limits: &self.settings.limits_cache, actual_model: &l.actual_model, models: &self.settings.models_cache, effort: l.rec.cfg.effort.as_deref(), note: l.note.as_deref(), queued: &l.queue, todos: chat::open_todos(&l.rec.blocks), editing: l.editing.is_some(),
                             git: self.quick.as_ref().filter(|q| q.cwd == l.rec.cfg.cwd && self.quick_repo).map(|q| (q.branch.as_deref().unwrap_or("HEAD"), q.files.len())),
                             providers: &self.provider_ready, provider_models: &self.settings.provider_models, agents: &self.agents };
                         // same column as the chat (centered, max 780) instead of the full width
@@ -1828,3 +1864,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 033 - Einstellungen ohne aeusseren Scrollbereich, Anbieter hinzufuegen oeffnet direkt die Seite KI-Anbieter
 // change 034 - Entwurf pro Session: angefangener Text bleibt beim Wechseln der Session erhalten
 // change 035 - Nutzungslimits live: Abfrage sofort beim Start, alle 5 Min im Vordergrund, 15 Min im Hintergrund, beim Zurückkehren ins Fenster - ohne Session über kurzlebige CLI, UI schläft dazwischen
+// change 036 - Skills: Claude CLI fuehrt eigene Skills aus, Desktop-Skills und andere Modelle bekommen die SKILL.md im Prompt, Skills im Hintergrund eingelesen
