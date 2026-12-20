@@ -3,3 +3,4 @@
 graphify-out/
 *.pdb
 start claude.bat
+*.exe
