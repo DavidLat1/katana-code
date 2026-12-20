@@ -305,7 +305,15 @@ fn tool_result_text(c: &serde_json::Value) -> String {
 }
 
 /// Index aller Claude-CLI-Sessions. Liest je Datei nur den Anfang (max. 200 Zeilen) fuer Titel/cwd.
+/// Titel und cwd stehen am Dateianfang und aendern sich nicht mehr: einmal gefunden, kommen sie aus dem Cache,
+/// danach wird je Datei nur noch das Aenderungsdatum gelesen.
 pub fn list_cli_index() -> Vec<IndexEntry> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    // Pfad -> (mtime beim letzten Lesen, gefundener Titel und cwd)
+    type Cache = Mutex<HashMap<PathBuf, (u64, Option<(String, PathBuf)>)>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(projects_dir()) else { return out };
     for d in dirs.flatten() {
@@ -314,6 +322,19 @@ pub fn list_cli_index() -> Vec<IndexEntry> {
             let p = f.path();
             if p.extension().and_then(|e| e.to_str()) != Some("jsonl") { continue; }
             let Some(sid) = p.file_stem().and_then(|s| s.to_str()).map(String::from) else { continue };
+            let mtime = mtime_unix(&p);
+            let cached = cache.lock().ok().and_then(|c| c.get(&p).cloned());
+            let known = match cached {
+                Some((_, Some(tc))) => Some(Some(tc)),
+                Some((m, None)) if m == mtime => Some(None), // leer oder ohne cwd und seitdem unveraendert
+                _ => None,
+            };
+            if let Some(k) = known {
+                if let Some((title, cwd)) = k {
+                    out.push(IndexEntry { id: format!("{CLI_PREFIX}{sid}"), title, cwd, updated_unix: mtime, cost_usd: 0.0, source: Source::ClaudeCli, tokens: 0, chat_only: false, cli_id: None });
+                }
+                continue;
+            }
             let Ok(file) = std::fs::File::open(&p) else { continue };
             let (mut title, mut cwd) = (String::new(), None::<PathBuf>);
             for line in BufReader::new(file).lines().take(200).map_while(Result::ok) {
@@ -332,9 +353,10 @@ pub fn list_cli_index() -> Vec<IndexEntry> {
                 }
                 if !title.is_empty() && cwd.is_some() { break; }
             }
-            let Some(cwd) = cwd else { continue }; // Datei ohne cwd (z.B. nur Metadaten) ueberspringen
-            if title.is_empty() { continue; }       // leere Session
-            out.push(IndexEntry { id: format!("{CLI_PREFIX}{sid}"), title, cwd, updated_unix: mtime_unix(&p), cost_usd: 0.0, source: Source::ClaudeCli, tokens: 0, chat_only: false, cli_id: None });
+            let found = cwd.filter(|_| !title.is_empty()).map(|c| (title.clone(), c));
+            if let Ok(mut c) = cache.lock() { c.insert(p.clone(), (mtime, found.clone())); }
+            let Some((title, cwd)) = found else { continue }; // leer oder ohne cwd (z.B. nur Metadaten)
+            out.push(IndexEntry { id: format!("{CLI_PREFIX}{sid}"), title, cwd, updated_unix: mtime, cost_usd: 0.0, source: Source::ClaudeCli, tokens: 0, chat_only: false, cli_id: None });
         }
     }
     out.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
@@ -528,3 +550,4 @@ mod tests {
 // change 004 - Turn-uuids beim CLI-Import merken - fuer Nachricht bearbeiten
 // change 005 - Turn-Statistik
 // change 006 - has_auto_title, title_prompt und clean_title fuer automatische Titel per Haiku
+// change 007 - CLI-Index mit Cache je Datei: Titel und cwd nur einmal lesen

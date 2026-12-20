@@ -56,7 +56,7 @@ pub fn program() -> PathBuf {
 pub fn ask_once(cwd: &std::path::Path, prompt: &str) -> anyhow::Result<String> {
     use std::io::Write;
     let mut cmd = std::process::Command::new(program());
-    cmd.args(["-p", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config", "--tools", ""])
+    cmd.args(["-p", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config", "--restricted", "--disable-slash-commands", "--tools", ""])
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -74,7 +74,7 @@ pub fn query_usage_once(cwd: &std::path::Path) -> anyhow::Result<Vec<RateLimitIn
     use std::io::{BufRead, Write};
     let mut cmd = std::process::Command::new(program());
     cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-              "--no-session-persistence", "--strict-mcp-config", "--tools", ""])
+              "--no-session-persistence", "--strict-mcp-config", "--restricted", "--disable-slash-commands", "--tools", ""])
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -989,3 +989,4 @@ mod tests {
 // change 005 - Aufraeumen: Testhilfe nur in Tests
 // change 006 - ask_once: einmalige Haiku-Anfrage ohne Werkzeuge und ohne gespeicherte Session
 // change 007 - query_usage_once: Abo-Limits ohne offene Session über kurzlebige CLI abfragen - nur initialize und get_usage, Timeout 30 s
+// change 008 - Limit- und Titel-Abfrage im schlanken Modus: restricted, ohne Slash-Befehle

@@ -82,6 +82,26 @@ pub fn italic() -> FontFamily { FontFamily::Name("Italic".into()) }
 /// Halbfett-kursiv.
 pub fn bold_italic() -> FontFamily { FontFamily::Name("BoldItalic".into()) }
 
+/// CJK-Schriften (rund 33 MB) erst laden, wenn solcher Text wirklich auftaucht.
+static CJK_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CJK_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+}
+
+/// Text ansehen, der gleich angezeigt wird: enthält er CJK-Zeichen, werden die Schriften nachgeladen.
+pub fn note_text(s: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !CJK_WANTED.load(Relaxed) && s.chars().any(is_cjk) { CJK_WANTED.store(true, Relaxed); }
+}
+
+/// Einmal pro Frame: fehlende CJK-Schriften nachladen, wenn sie gebraucht werden.
+pub fn ensure_fonts(ctx: &egui::Context) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CJK_WANTED.load(Relaxed) && !CJK_LOADED.swap(true, Relaxed) { load_fonts(ctx); ctx.request_repaint(); }
+}
+
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let dir = std::path::Path::new("C:\\Windows\\Fonts");
@@ -105,8 +125,9 @@ fn load_fonts(ctx: &egui::Context) {
     let semi_italic_ok = add("segoesemiitalic", "seguisbi.ttf");
     let sym = add("segoesym", "seguisym.ttf");
     // CJK als letzter Fallback, damit chinesische, japanische und koreanische Zeichen nicht als Kästchen erscheinen
-    let cjk = add("cjk", "msyh.ttc");
-    let korean = add("korean", "malgun.ttf");
+    let want_cjk = CJK_WANTED.load(std::sync::atomic::Ordering::Relaxed);
+    let cjk = want_cjk && add("cjk", "msyh.ttc");
+    let korean = want_cjk && add("korean", "malgun.ttf");
     let tail: Vec<&str> = [("cjk", cjk), ("korean", korean)].into_iter().filter(|x| x.1).map(|x| x.0).collect();
     if sans {
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
@@ -248,3 +269,4 @@ pub fn snapped_pad(ui: &egui::Ui, pad: f32) -> f32 {
 // change 006 - Halbfett statt Fett, echte Kursivschnitte fuer den Chat
 // change 007 - ungenutzten flat_button entfernt
 // change 008 - CJK-Fallback: Microsoft YaHei und Malgun Gothic fuer asiatische Zeichen
+// change 009 - CJK-Schriften erst bei Bedarf laden: note_text und ensure_fonts

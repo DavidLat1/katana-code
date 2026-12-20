@@ -17,6 +17,19 @@ use std::sync::Arc;
 
 fn main() -> eframe::Result {
     let s = Settings::load();
+    // OpenGL braucht rund ein Drittel des Arbeitsspeichers von DX12 (gemessen ~126 MB statt ~340 MB).
+    // Klappt OpenGL nicht, startet die App mit DX12 neu.
+    let gl = eframe::wgpu::Backends::GL;
+    match eframe::run_native("Katana Code", native_options(&s, gl), Box::new({ let s = s.clone(); move |cc| Ok(Box::new(App::new(cc, s))) })) {
+        Err(e) if std::env::var_os("WGPU_BACKEND").is_none() => {
+            eprintln!("OpenGL renderer failed ({e}), falling back to DX12");
+            eframe::run_native("Katana Code", native_options(&s, eframe::wgpu::Backends::DX12), Box::new(move |cc| Ok(Box::new(App::new(cc, s)))))
+        }
+        r => r,
+    }
+}
+
+fn native_options(s: &Settings, backends: eframe::wgpu::Backends) -> eframe::NativeOptions {
     let mut vp = egui::ViewportBuilder::default()
         .with_inner_size([s.window_width.max(900.0), s.window_height.max(600.0)])
         .with_min_inner_size([760.0, 520.0])
@@ -27,21 +40,23 @@ fn main() -> eframe::Result {
     if let (Some(x), Some(y)) = (s.window_x, s.window_y) {
         if (-4000.0..8000.0).contains(&x) && (-50.0..4000.0).contains(&y) { vp = vp.with_position([x, y]); }
     }
-    let opts = eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: vp,
-        wgpu_options: wgpu_options(),
+        wgpu_options: wgpu_options(backends),
+        // Keine Aufzählung aller Windows-Schriften beim Start: eigene Schriften decken Latein, Symbole und Emoji ab,
+        // CJK wird bei Bedarf nachgeladen (theme::ensure_fonts)
+        system_font_fallback: false,
         ..Default::default()
-    };
-    eframe::run_native("Katana Code", opts, Box::new(|cc| Ok(Box::new(App::new(cc, s)))))
+    }
 }
 
-/// Vulkan-Treiber auf manchen Windows-Systemen crasht (0xc0000005): DX12 bevorzugen, GL als Fallback.
+/// Renderer-Backend festlegen (Vulkan-Treiber crashen auf manchen Systemen mit 0xc0000005, daher nie Vulkan).
 /// Per Umgebungsvariable `WGPU_BACKEND` weiterhin überschreibbar.
-fn wgpu_options() -> eframe::WgpuConfiguration {
+fn wgpu_options(backends: eframe::wgpu::Backends) -> eframe::WgpuConfiguration {
     let mut cfg = eframe::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut cfg.wgpu_setup {
         if std::env::var_os("WGPU_BACKEND").is_none() {
-            c.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
+            c.instance_descriptor.backends = backends;
         }
     }
     cfg
@@ -118,6 +133,8 @@ enum GitMsg {
     ProviderModels(String, Result<Vec<String>, String>),
     /// Status der Abo-CLIs.
     Agents(Vec<settings_view::AgentStatus>),
+    /// Installierte Abo-CLIs (schnelle Suche beim Start).
+    AgentsFound(Vec<BackendKind>),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -208,7 +225,7 @@ impl App {
         app.set_view.cli_logged_in = Some(settings::claude_cli_logged_in());
         app.check_cli();
         app.refresh_providers();
-        app.check_agents();
+        app.find_agents();
         app.switch_context();
         app
     }
@@ -245,8 +262,9 @@ impl App {
     }
 
     fn refresh_index(&mut self) {
-        // rescan the CLI history in the background at most every 20 s
-        if self.cli_scan.map_or(true, |t| t.elapsed().as_secs() >= 20) {
+        // rescan the CLI history in the background at most every 20 s (2 min while the window is in the background)
+        let every = if self.was_focused { 20 } else { 120 };
+        if self.cli_scan.map_or(true, |t| t.elapsed().as_secs() >= every) {
             self.cli_scan = Some(std::time::Instant::now());
             let slot = self.cli_index.clone(); let ctx = self.ctx.clone();
             std::thread::spawn(move || {
@@ -256,12 +274,15 @@ impl App {
             });
         }
         if let Some(cli) = self.cli_index.lock().ok().and_then(|mut s| s.take()) {
-            self.cli_cache = cli; self.index_dirty = true;
+            // only rebuild the list when something actually changed
+            let same = cli.len() == self.cli_cache.len() && cli.iter().zip(&self.cli_cache).all(|(a, b)| a.id == b.id && a.updated_unix == b.updated_unix && a.title == b.title);
+            if !same { self.cli_cache = cli; self.index_dirty = true; }
         }
         if self.index_dirty {
             let mut v = self.store.list_index();
             crate::store::sessions::merge_cli(&mut v, self.cli_cache.clone());
             v.retain(|e| !self.settings.hidden_sessions.contains(&e.id));
+            for e in &v { theme::note_text(&e.title); }
             self.index = v; self.index_dirty = false;
         }
     }
@@ -347,9 +368,12 @@ impl App {
         let rec = self.store.load(id).or_else(|_| crate::store::sessions::import_cli(id));
         match rec {
             Ok(mut rec) => {
+                theme::note_text(&rec.title);
+                for b in &rec.blocks { if let Block::User(t) | Block::Assistant(t) = b { theme::note_text(t); } }
                 if rec.cli_session_id.is_none() { rec.cli_session_id = Some(id.trim_start_matches("cli:").to_string()); }
                 // CLI-Session lokal weiterführen: eigene ID, damit Speichern/Umbenennen funktioniert (die CLI-Datei bleibt unverändert)
                 if rec.id.starts_with("cli:") { rec.id = uuid::Uuid::new_v4().to_string(); }
+                if !rec.cfg.chat_only && sidebar::same_path(&rec.cfg.cwd, &settings::base_dir().join("chat")) { rec.cfg.chat_only = true; }
                 // alte Chat-Sessions liefen im Plan-Modus: auf Manuell + gesperrte Schreib-Tools umstellen
                 if rec.cfg.chat_only && rec.cfg.disallowed_tools.is_empty() {
                     rec.cfg.permission_mode = PermissionMode::Default;
@@ -653,6 +677,21 @@ impl App {
         let m = if model == "default" { crate::ui::i18n::t("Standard", "Default").to_string() } else { model };
         let ctx = self.ctx.clone();
         self.toasts.info(&ctx, format!("{} {name} · {m}", crate::ui::i18n::t("Modell:", "Model:")));
+    }
+
+    /// Beim Start nur nachsehen, ob Codex und Antigravity installiert sind (Suche im PATH, kein Prozess).
+    /// Version, Anmeldung und Kontingent prüft erst die Einstellungsseite (check_agents).
+    fn find_agents(&mut self) {
+        let (tx, ctx) = (self.git_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            use backend::agent_cli::{self as ac, Kind};
+            let found: Vec<BackendKind> = [Kind::Codex, Kind::Antigravity].into_iter()
+                .filter(|k| ac::find_program(k.program_name()).is_some())
+                .map(|k| match k { Kind::Codex => BackendKind::CodexCli, Kind::Antigravity => BackendKind::Antigravity })
+                .collect();
+            let _ = tx.send(GitMsg::AgentsFound(found));
+            ctx.request_repaint();
+        });
     }
 
     /// Status von Codex und Antigravity im Hintergrund prüfen (Version, Anmeldung, Kontingent).
@@ -992,7 +1031,7 @@ impl App {
                     UiEvent::Retrying { attempt, delay_ms, error } => {
                         l.note = Some(format!("{} {attempt} · {}s · {}", crate::ui::i18n::t("Neuer Versuch", "Retry"), delay_ms / 1000, error.chars().take(80).collect::<String>()));
                     }
-                    UiEvent::TextDelta(t) => match l.rec.blocks.last_mut() { Some(Block::Assistant(s)) => s.push_str(&t), _ => l.rec.blocks.push(Block::Assistant(t)) },
+                    UiEvent::TextDelta(t) => { theme::note_text(&t); match l.rec.blocks.last_mut() { Some(Block::Assistant(s)) => s.push_str(&t), _ => l.rec.blocks.push(Block::Assistant(t)) } },
                     UiEvent::ThinkingDelta(t) => match l.rec.blocks.last_mut() { Some(Block::Thinking(s)) => s.push_str(&t), _ => l.rec.blocks.push(Block::Thinking(t)) },
                     UiEvent::ToolUse { id, name, input } => l.rec.blocks.push(Block::Tool { id, name, input, output: None, is_error: false }),
                     UiEvent::ToolResult { id, output, is_error } => {
@@ -1218,7 +1257,8 @@ impl App {
         let Some(l) = self.active.and_then(|i| self.live.get(i)) else { return };
         if l.rec.cfg.chat_only { return; }
         let cwd = l.rec.cfg.cwd.clone();
-        let stale = self.quick_at.map_or(true, |t| t.elapsed().as_secs() >= 15) || self.quick.as_ref().map_or(self.quick_repo, |q| q.cwd != cwd);
+        let every = if self.was_focused { 15 } else { 90 }; // im Hintergrund seltener git status
+        let stale = self.quick_at.map_or(true, |t| t.elapsed().as_secs() >= every) || self.quick.as_ref().map_or(self.quick_repo, |q| q.cwd != cwd);
         if !stale { return; }
         self.quick_busy = true;
         self.quick_at = Some(std::time::Instant::now());
@@ -1258,6 +1298,10 @@ impl App {
                     if self.agents.contains(&BackendKind::Antigravity) && !self.settings.provider_models.contains_key("agy") { self.fetch_provider_models("agy".into()); }
                     self.set_view.agents = Some(list);
                 }
+                GitMsg::AgentsFound(found) => {
+                    if self.set_view.agents.is_none() { self.agents = found; }
+                    if self.agents.contains(&BackendKind::Antigravity) && !self.settings.provider_models.contains_key("agy") { self.fetch_provider_models("agy".into()); }
+                }
                 GitMsg::ProviderModels(id, r) => {
                     match &r {
                         Ok(v) => { self.settings.provider_models.insert(id.clone(), v.clone()); self.settings_dirty = true; }
@@ -1284,6 +1328,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         use crate::ui::i18n::t;
+        theme::ensure_fonts(ui.ctx());
         self.poll_backend();
         self.poll_git();
         self.poll_cmd();
@@ -1325,9 +1370,11 @@ impl eframe::App for App {
         let p = theme::pal_ui(ui);
 
         // Session items: cached index + live (unsaved) sessions
+        // CLI-Sessions aus dem internen Chat-Ordner gehören in den Chat-Bereich, nicht unter die Projekte
+        let chat_dir = settings::base_dir().join("chat");
         let mut items: Vec<sidebar::SessionItem> = self.index.iter()
             .filter(|e| self.live_index(&e.id).is_none())
-            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only, pinned: false, archived: false })
+            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only || sidebar::same_path(&e.cwd, &chat_dir), pinned: false, archived: false })
             .collect();
         for l in &self.live {
             if l.rec.blocks.is_empty() && !l.running { continue; }
@@ -1416,6 +1463,7 @@ impl eframe::App for App {
                 sidebar::SidebarAction::SetCodeMode(m) => { self.settings.code_mode = m; self.settings_dirty = true; self.switch_context(); }
                 sidebar::SidebarAction::PickProject => pick = true,
                 sidebar::SidebarAction::OpenProject(d) => self.set_project(d),
+                sidebar::SidebarAction::NewSessionIn(d) => { self.set_project(d); self.new_session(); }
                 sidebar::SidebarAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
             }
         }
@@ -1865,3 +1913,5 @@ fn transcript(blocks: &[Block]) -> String {
 // change 034 - Entwurf pro Session: angefangener Text bleibt beim Wechseln der Session erhalten
 // change 035 - Nutzungslimits live: Abfrage sofort beim Start, alle 5 Min im Vordergrund, 15 Min im Hintergrund, beim Zurückkehren ins Fenster - ohne Session über kurzlebige CLI, UI schläft dazwischen
 // change 036 - Skills: Claude CLI fuehrt eigene Skills aus, Desktop-Skills und andere Modelle bekommen die SKILL.md im Prompt, Skills im Hintergrund eingelesen
+// change 037 - Projekte und Anheften: neue Session in einem Projekt, Chat-Ordner-Sessions als Chats
+// change 038 - Performance: OpenGL-Renderer mit DX12-Fallback, keine System-Schriftsuche, CJK-Schriften bei Bedarf, Codex/Antigravity beim Start nur im PATH suchen, CLI-Verlauf mit Cache, seltener im Hintergrund

@@ -798,6 +798,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
                 .font(egui::TextStyle::Body)
                 .show(ui)
         }).inner;
+        if out.response.changed() { theme::note_text(&st.text); }
         if st.focus_next {
             out.response.request_focus();
             let end = egui::text::CCursor::new(st.text.chars().count());
@@ -958,3 +959,4 @@ mod walk_tests {
 // change 013 - Denkaufwand als Schieberegler mit wandernder Farbe, Beschreibung und weich gleitendem Regler
 // change 014 - Modus-Auswahl aus dem Plus-Menue entfernt: doppelt zum Modus-Chip
 // change 015 - Skills im Slash-Menue: Claude CLI und Claude Desktop App mit Herkunft und Beschreibung, lange Beschreibungen gekuerzt mit Tooltip
+// change 016 - Eingabetext meldet CJK-Zeichen fuer das Nachladen der Schriften

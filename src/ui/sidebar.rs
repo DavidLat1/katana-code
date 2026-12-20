@@ -70,6 +70,8 @@ pub enum SidebarAction {
     ToggleSidebar,
     Pin(String, bool),
     Archive(String, bool),
+    /// Neue Session in diesem Projekt starten.
+    NewSessionIn(PathBuf),
 }
 
 #[derive(Default)]
@@ -83,6 +85,10 @@ pub struct SidebarState {
     confirm_delete: Option<String>,
     /// Archiv statt der normalen Liste zeigen.
     show_archive: bool,
+    /// Auf- und zugeklappte Projekte (Standard: nur das aktuelle offen).
+    open_projects: std::collections::HashMap<PathBuf, bool>,
+    /// Projekte, bei denen alle Sessions statt der neuesten gezeigt werden.
+    show_all: std::collections::HashSet<PathBuf>,
 }
 
 pub struct SidebarInput<'a> {
@@ -190,41 +196,18 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
         // ---- New ----
         let new_label = if inp.code_mode { t("Neue Session", "New session") } else { t("Neuer Chat", "New chat") };
         if nav_row(ui, Icon::Plus, new_label, false, true).on_hover_text(t("Strg+N", "Ctrl+N")).clicked() { actions.push(SidebarAction::NewSession); }
-
-        // ---- Project picker (Code mode) ----
-        if inp.code_mode {
-            let name = inp.project.map(project_name).unwrap_or_else(|| t("Projekt wählen", "Choose project").into());
-            let r = nav_row(ui, Icon::Folder, &name, false, false);
-            icons::paint(ui.painter(), Icon::ChevronDown, pos2(r.rect.max.x - 16.0, r.rect.center().y), 12.0, p.dim);
-            if let Some(pp) = inp.project { r.clone().on_hover_text(pp.display().to_string()); }
-            egui::Popup::menu(&r).width(r.rect.width()).show(|ui| {
-                ui.set_min_width(r.rect.width() - 12.0);
-                if ui.button(t("Ordner öffnen …   Strg+O", "Open folder …   Ctrl+O")).clicked() { actions.push(SidebarAction::PickProject); ui.close(); }
-                if !inp.recent.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new(t("Zuletzt verwendet", "Recent")).small().color(p.dim));
-                    for d in inp.recent.iter().take(12) {
-                        let cur = inp.project == Some(d.as_path());
-                        let label = if cur { format!("✓  {}", project_name(d)) } else { format!("     {}", project_name(d)) };
-                        if ui.button(label).on_hover_text(d.display().to_string()).clicked() { actions.push(SidebarAction::OpenProject(d.clone())); ui.close(); }
-                    }
-                }
-            });
-        }
         ui.add_space(6.0);
 
         // ---- Search with dropdown ----
         search_box(ui, st, inp, &mut actions);
         ui.add_space(10.0);
 
-        // ---- Session list for current mode / project ----
-        let in_scope: Vec<&SessionItem> = inp.sessions.iter().filter(|s| {
-            if inp.code_mode { !s.chat_only && inp.project.map_or(true, |pp| same_path(&s.cwd, pp)) } else { s.chat_only }
-        }).collect();
+        // ---- Session list ----
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let off = i18n::local_offset_secs();
+        let in_scope: Vec<&SessionItem> = inp.sessions.iter().filter(|s| s.chat_only != inp.code_mode).collect();
         let archived_n = in_scope.iter().filter(|s| s.archived).count();
         if archived_n == 0 { st.show_archive = false; }
-        let mut list: Vec<&SessionItem> = in_scope.into_iter().filter(|s| s.archived == st.show_archive).collect();
-        list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated_unix.cmp(&a.updated_unix)));
         if st.show_archive {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t("Archiv", "Archive")).small().strong().color(p.dim));
@@ -234,28 +217,43 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
             });
         }
         ui.add_space(2.0);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let off = i18n::local_offset_secs();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if list.is_empty() {
-                ui.add_space(6.0);
-                let hint = if inp.code_mode { t("Noch keine Sessions in diesem Projekt.", "No sessions in this project yet.") } else { t("Noch keine Chats.", "No chats yet.") };
-                ui.label(RichText::new(hint).color(p.dim).size(12.5));
+            if st.show_archive {
+                let mut list: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| s.archived).collect();
+                list.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+                for s in list { session_row(ui, st, s, inp.active == Some(s.id.as_str()), inp.code_mode, 0.0, &mut actions); }
+                return;
             }
-            // Gruppen: Angeheftet, dann Heute / Gestern / Letzte 7 Tage / Letzte 30 Tage / Älter
-            let mut last: Option<Option<DateGroup>> = None;
-            for s in list {
-                let g = if s.pinned && !st.show_archive { None } else { Some(DateGroup::of(s.updated_unix, now, off)) };
-                if last != Some(g) {
-                    if last.is_some() { ui.add_space(8.0); }
-                    let label = g.map_or(t("Angeheftet", "Pinned"), |g| g.label());
-                    ui.label(RichText::new(label).small().strong().color(p.dim));
-                    ui.add_space(2.0);
-                    last = Some(g);
+            // Angeheftet: in beiden Modi oben, im Code-Modus aus allen Projekten
+            let mut pinned: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| s.pinned && !s.archived).collect();
+            pinned.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+            if !pinned.is_empty() {
+                section_label(ui, t("Angeheftet", "Pinned"));
+                for s in &pinned { session_row(ui, st, s, inp.active == Some(s.id.as_str()), inp.code_mode, 0.0, &mut actions); }
+                ui.add_space(8.0);
+            }
+            if inp.code_mode {
+                projects_list(ui, st, inp, &in_scope, &mut actions);
+            } else {
+                let mut list: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| !s.archived && !s.pinned).collect();
+                list.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+                if list.is_empty() && pinned.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(t("Noch keine Chats.", "No chats yet.")).color(p.dim).size(12.5));
                 }
-                session_row(ui, st, s, inp.active == Some(s.id.as_str()), &mut actions);
+                // Heute / Gestern / Letzte 7 Tage / Letzte 30 Tage / Älter
+                let mut last: Option<DateGroup> = None;
+                for s in list {
+                    let g = DateGroup::of(s.updated_unix, now, off);
+                    if last != Some(g) {
+                        if last.is_some() { ui.add_space(8.0); }
+                        section_label(ui, g.label());
+                        last = Some(g);
+                    }
+                    session_row(ui, st, s, inp.active == Some(s.id.as_str()), false, 0.0, &mut actions);
+                }
             }
-            if archived_n > 0 && !st.show_archive {
+            if archived_n > 0 {
                 ui.add_space(10.0);
                 if ui.add(egui::Label::new(RichText::new(format!("🗄  {} ({archived_n})", t("Archiv", "Archive"))).size(12.0).color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     st.show_archive = true;
@@ -341,7 +339,103 @@ fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n { s.chars().take(n - 1).collect::<String>() + "…" } else { s.to_string() }
 }
 
-fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, selected: bool, actions: &mut Vec<SidebarAction>) {
+/// Kleine Abschnittsüberschrift in der Liste.
+fn section_label(ui: &mut egui::Ui, label: &str) {
+    let p = pal_ui(ui);
+    ui.label(RichText::new(label).small().strong().color(p.dim));
+    ui.add_space(2.0);
+}
+
+/// Projekte wie in der Claude Code App: aufklappbare Ordner mit ihren Sessions.
+/// Reihenfolge: aktuelles Projekt, dann nach letzter Aktivität; zuletzt geöffnete Ordner ohne Sessions am Ende.
+fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, in_scope: &[&SessionItem], actions: &mut Vec<SidebarAction>) {
+    let p = pal_ui(ui);
+    // Kopfzeile mit „+“ zum Öffnen eines Ordners
+    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    ui.painter().text(pos2(hr.min.x, hr.center().y), Align2::LEFT_CENTER, t("Projekte", "Projects"), FontId::proportional(11.0), p.dim);
+    let plus_rect = egui::Rect::from_center_size(pos2(hr.max.x - 12.0, hr.center().y), vec2(22.0, 20.0));
+    let plus = ui.interact(plus_rect, ui.scope_id().with("proj_add"), Sense::click());
+    if plus.hovered() { ui.painter().rect_filled(plus_rect, 5, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    icons::paint(ui.painter(), Icon::Plus, plus_rect.center(), 12.0, if plus.hovered() { p.text } else { p.dim });
+    if plus.on_hover_text(t("Ordner öffnen … (Strg+O)", "Open folder … (Ctrl+O)")).clicked() { actions.push(SidebarAction::PickProject); }
+    ui.add_space(2.0);
+
+    // Projekte sammeln: Sitzungsordner + zuletzt geöffnete Ordner
+    let mut projects: Vec<(PathBuf, u64)> = Vec::new();
+    for s in in_scope.iter().filter(|s| !s.archived) {
+        match projects.iter_mut().find(|(d, _)| same_path(d, &s.cwd)) {
+            Some(e) => e.1 = e.1.max(s.updated_unix),
+            None => projects.push((s.cwd.clone(), s.updated_unix)),
+        }
+    }
+    for d in inp.recent { if !projects.iter().any(|(x, _)| same_path(x, d)) { projects.push((d.clone(), 0)); } }
+    let is_cur = |d: &Path| inp.project.is_some_and(|c| same_path(c, d));
+    projects.sort_by(|a, b| is_cur(&b.0).cmp(&is_cur(&a.0)).then(b.1.cmp(&a.1)));
+    if projects.is_empty() {
+        ui.label(RichText::new(t("Noch kein Projekt – öffne einen Ordner mit +.", "No project yet – open a folder with +.")).color(p.dim).size(12.5));
+        return;
+    }
+    for (dir, _) in projects {
+        let cur = is_cur(&dir);
+        let open = *st.open_projects.get(&dir).unwrap_or(&cur);
+        let mut sessions: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| !s.archived && !s.pinned && same_path(&s.cwd, &dir)).collect();
+        sessions.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+        let running = sessions.iter().any(|s| s.running);
+        // Projektzeile: Pfeil, Ordner, Name; beim Darüberfahren „+“ für eine neue Session darin
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        let add_rect = egui::Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(24.0, 24.0));
+        let add = ui.interact(add_rect, ui.scope_id().with(("proj_new", &dir)), Sense::click());
+        let hot = r.hovered() || add.hovered();
+        if ui.is_rect_visible(rect) {
+            let fill = if hot { p.card } else { Color32::TRANSPARENT };
+            ui.painter().rect_filled(rect, 8, fill);
+            icons::paint(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pos2(rect.min.x + 10.0, rect.center().y), 9.0, p.dim);
+            icons::paint(ui.painter(), Icon::Folder, pos2(rect.min.x + 26.0, rect.center().y), 14.0, if cur { p.accent } else { p.dim });
+            let max_chars = ((rect.width() - 80.0) / 7.0).max(6.0) as usize;
+            let name = clip(&project_name(&dir), max_chars);
+            let font = FontId::proportional(13.5);
+            ui.painter().text(pos2(rect.min.x + 40.0, rect.center().y), Align2::LEFT_CENTER, name, font, if cur { p.text } else { p.text.gamma_multiply(0.85) });
+            if hot {
+                if add.hovered() { ui.painter().rect_filled(add_rect, 6, p.card_hover); }
+                icons::paint(ui.painter(), Icon::Plus, add_rect.center(), 12.0, if add.hovered() { p.text } else { p.dim });
+            } else if running {
+                ui.painter().circle_filled(pos2(rect.max.x - 15.0, rect.center().y), 3.5, p.accent);
+            } else if !sessions.is_empty() {
+                ui.painter().text(pos2(rect.max.x - 15.0, rect.center().y), Align2::CENTER_CENTER, sessions.len().to_string(), FontId::proportional(11.0), p.dim);
+            }
+        }
+        if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        if add.on_hover_text(t("Neue Session in diesem Projekt", "New session in this project")).clicked() {
+            actions.push(SidebarAction::NewSessionIn(dir.clone()));
+        } else if r.clone().on_hover_text(dir.display().to_string()).clicked() {
+            st.open_projects.insert(dir.clone(), !open);
+        }
+        r.context_menu(|ui| {
+            if ui.button(t("＋  Neue Session", "＋  New session")).clicked() { actions.push(SidebarAction::NewSessionIn(dir.clone())); ui.close(); }
+            if ui.button(t("📂  Als aktuelles Projekt wählen", "📂  Make current project")).clicked() { actions.push(SidebarAction::OpenProject(dir.clone())); ui.close(); }
+        });
+        if !open { continue; }
+        if sessions.is_empty() {
+            ui.label(RichText::new(format!("      {}", t("Noch keine Sessions", "No sessions yet"))).color(p.dim).size(12.0));
+            continue;
+        }
+        let all = st.show_all.contains(&dir);
+        let limit = if all { usize::MAX } else { 5 };
+        for s in sessions.iter().take(limit) {
+            session_row(ui, st, s, inp.active == Some(s.id.as_str()), false, 16.0, actions);
+        }
+        if sessions.len() > 5 {
+            let label = if all { t("Weniger anzeigen", "Show less").to_string() } else { format!("{} ({})", t("Alle anzeigen", "Show all"), sessions.len()) };
+            let r = ui.horizontal(|ui| { ui.add_space(26.0); ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.dim)).sense(Sense::click())) }).inner;
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if all { st.show_all.remove(&dir); } else { st.show_all.insert(dir.clone()); }
+            }
+        }
+        ui.add_space(4.0);
+    }
+}
+
+fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, selected: bool, show_project: bool, indent: f32, actions: &mut Vec<SidebarAction>) {
     let p: &Palette = pal_ui(ui);
     if let Some((id, buf)) = st.renaming.as_mut() {
         if *id == s.id {
@@ -357,35 +451,50 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
             return;
         }
     }
-    let h = 44.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let h = if indent > 0.0 { 38.0 } else { 44.0 };
+    let (full, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let rect = egui::Rect::from_min_max(pos2(full.min.x + indent, full.min.y), full.max);
+    // Knöpfe beim Darüberfahren: Anheften und ⋯ (Menü wie beim Rechtsklick)
+    let dots_rect = egui::Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(24.0, 24.0));
+    let pin_rect = egui::Rect::from_center_size(pos2(rect.max.x - 40.0, rect.center().y), vec2(24.0, 24.0));
+    let dots = ui.interact(dots_rect, ui.scope_id().with(("dots", &s.id)), Sense::click());
+    let pin = ui.interact(pin_rect, ui.scope_id().with(("pin", &s.id)), Sense::click());
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&dots));
+    let hot = resp.hovered() || dots.hovered() || pin.hovered() || menu_open;
     if ui.is_rect_visible(rect) {
-        let fill = if selected { p.card_hover } else if resp.hovered() { p.card } else { Color32::TRANSPARENT };
+        let fill = if selected { p.card_hover } else if hot { p.card } else { Color32::TRANSPARENT };
         ui.painter().rect_filled(rect, 8, fill);
         let tx = rect.min.x + 10.0;
-        let max_chars = ((rect.width() - 34.0) / 7.0).max(6.0) as usize;
+        let reserve = if hot && !s.running { 62.0 } else { 34.0 };
+        let max_chars = ((rect.width() - reserve) / 7.0).max(6.0) as usize;
         let title = clip(display_title(&s.title), max_chars);
-        ui.painter().text(pos2(tx, rect.min.y + 14.0), Align2::LEFT_CENTER, title, FontId::proportional(13.5), p.text);
-        let meta = if s.tokens > 0 { format!("{}  ·  {} {}", i18n::time_ago(s.updated_unix), i18n::tokens(s.tokens), t("Tokens", "tokens")) } else { i18n::time_ago(s.updated_unix) };
-        ui.painter().text(pos2(tx, rect.min.y + 31.0), Align2::LEFT_CENTER, meta, FontId::proportional(11.0), p.dim);
+        let compact = indent > 0.0;
+        let ty = if compact { rect.min.y + 12.0 } else { rect.min.y + 14.0 };
+        ui.painter().text(pos2(tx, ty), Align2::LEFT_CENTER, title, FontId::proportional(if compact { 13.0 } else { 13.5 }), p.text);
+        let mut meta = i18n::time_ago(s.updated_unix);
+        if show_project { meta = format!("{}  ·  {meta}", project_name(&s.cwd)); }
+        if s.tokens > 0 && !compact { meta = format!("{meta}  ·  {} {}", i18n::tokens(s.tokens), t("Tokens", "tokens")); }
+        ui.painter().text(pos2(tx, if compact { rect.min.y + 27.0 } else { rect.min.y + 31.0 }), Align2::LEFT_CENTER, clip(&meta, max_chars + 6), FontId::proportional(11.0), p.dim);
         if s.running {
             let tt = ui.input(|i| i.time);
             let a = (0.55 + 0.45 * (tt * 4.0).sin()) as f32;
             ui.painter().circle_filled(pos2(rect.max.x - 14.0, rect.center().y), 4.0, p.accent.gamma_multiply(a));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        } else if s.pinned && !resp.hovered() {
-            ui.painter().text(pos2(rect.max.x - 14.0, rect.min.y + 14.0), Align2::CENTER_CENTER, "📌", FontId::proportional(10.0), p.dim);
+        } else if s.pinned && !hot {
+            ui.painter().text(pos2(rect.max.x - 14.0, ty), Align2::CENTER_CENTER, "📌", FontId::proportional(10.0), p.dim);
         }
     }
-    // ⋯-Knopf: klickbar, öffnet dasselbe Menü wie der Rechtsklick
-    let dots_rect = egui::Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(24.0, 24.0));
-    let dots = ui.interact(dots_rect, ui.scope_id().with(("dots", &s.id)), Sense::click());
-    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&dots));
-    if !s.running && (resp.hovered() || dots.hovered() || menu_open) {
-        if dots.hovered() { ui.painter().rect_filled(dots_rect, 6, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-        ui.painter().text(dots_rect.center(), Align2::CENTER_CENTER, "⋯", FontId::proportional(16.0), if dots.hovered() { p.text } else { p.dim });
+    if !s.running && hot {
+        for (r, glyph, size) in [(&dots, "⋯", 16.0), (&pin, "📌", 11.0)] {
+            let rr = r.rect;
+            if r.hovered() { ui.painter().rect_filled(rr, 6, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            let col = if r.hovered() || (glyph == "📌" && s.pinned) { p.text } else { p.dim };
+            ui.painter().text(rr.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(size), col);
+        }
     }
-    if resp.clicked() && !dots.clicked() { actions.push(SidebarAction::Select(s.id.clone())); }
+    if !s.archived && !s.running && pin.clone().on_hover_text(if s.pinned { t("Lösen", "Unpin") } else { t("Anheften", "Pin") }).clicked() {
+        actions.push(SidebarAction::Pin(s.id.clone(), !s.pinned));
+    } else if resp.clicked() && !dots.clicked() { actions.push(SidebarAction::Select(s.id.clone())); }
     egui::Popup::menu(&dots).width(190.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| row_menu(ui, st, s, actions));
     resp.context_menu(|ui| row_menu(ui, st, s, actions));
 }
@@ -441,3 +550,4 @@ mod tests {
 // change 005 - Footer: Nutzungsring mit 5-h- und Wochenlimit statt Token-Summe, Popover mit allen Limits
 // change 006 - Datumsgruppen Heute Gestern 7 und 30 Tage Aelter, Anheften, Archiv, klickbares Drei-Punkte-Menue
 // change 007 - Footer: nur noch eine Trennlinie - Panel-Separator abgeschaltet
+// change 008 - Projekte wie in der Claude Code App: aufklappbare Projektordner mit Sessions, Plus fuer neue Session, Anheften-Knopf an jeder Zeile

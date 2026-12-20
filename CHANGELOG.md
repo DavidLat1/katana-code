@@ -10,10 +10,19 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 ## [0.3.2] - 2026-12-20
 
 ### Added
+- Projects in the sidebar like in the Claude Code app: in Code mode every project folder is a collapsible group with its sessions (newest five, Show all for the rest), a `+` on hover starts a new session in that project, and `+` next to Projects opens a folder.
+- Pin button on every session row (on hover). Pinned sessions stay at the top, in Code mode from all projects.
 - Skills in the `/` menu: skills from the Claude CLI (your own, project and plugin skills) and from the Claude desktop app, each with its source and description. Type `/name` followed by the task. The Claude CLI runs its own skills itself; desktop skills and all other models (API, OpenAI-compatible providers, Codex, Antigravity) get the skill instructions with the request, and models that can read files also get the skill folder.
 - Effort slider in the model menu: drag or click from Default to Max, the colour, level name and short description change as you move it. Arrow keys work while the pointer is over it.
 
 ### Changed
+- Much lighter start and idle: about 125 MB of memory instead of about 390 MB, and roughly a third of the CPU time at startup.
+  - OpenGL renderer instead of DX12, with an automatic fallback to DX12 if OpenGL is not available.
+  - Fonts for Chinese, Japanese and Korean (about 33 MB) load only when such text appears, and the system font scan at startup is gone.
+  - Codex and Antigravity are only looked up on the PATH at startup; version, sign-in and quota are checked when you open the settings page.
+  - The usage-limit and title queries start the Claude CLI in a minimal mode without plugins, hooks and language servers.
+  - The Claude CLI history is cached per file and the sidebar is only rebuilt when something changed. Git status and history scans run less often while the window is in the background.
+- Claude CLI sessions from the app's internal chat folder now show up under Chat instead of as a project.
 - Model menu is easier to scan: each provider is a collapsible group that shows the active model or the number of models. Only Claude and the provider in use start expanded, and searching opens every group with matches.
 - The model menu never extends past the window edge: the model list scrolls while search, effort and connection stay in place.
 - The mode picker was removed from the plus menu, since the mode chip next to the model picker already offers it.
