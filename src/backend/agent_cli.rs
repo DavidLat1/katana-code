@@ -419,6 +419,7 @@ async fn run_turn(ctx: &mut Ctx, prompt: &str, images: &[(String, String)], p: &
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     let mut child = cmd.spawn().map_err(|e| format!("{} {}: {e}", ctx.kind.label(), crate::ui::i18n::t("konnte nicht gestartet werden", "could not be started")))?;
+    crate::proc_job::adopt_tokio(&child);
     let pid = child.id();
     if let Some(mut si) = child.stdin.take() {
         if ctx.kind == Kind::Codex { si.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?; }
@@ -586,3 +587,4 @@ mod tests {
 // change 001 - Neu: Codex CLI und Gemini CLI als Backend - Start ueber die offizielle CLI, JSONL auf Chat-Ereignisse, Modi auf Sandbox bzw. Freigabe, Fortsetzen per Session-ID
 // change 002 - Gemini CLI durch Antigravity ersetzt: agy -p stream-json, Modi, Fortsetzen per Konversations-ID, Modellliste und Kontingent
 // change 003 - Dateiendung der Bild-Temp-Dateien bereinigt
+// change 004 - Prozess im Job-Objekt: endet mit der App

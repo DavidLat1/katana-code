@@ -46,6 +46,9 @@ pub struct Settings {
     pub default_effort: Option<String>,
     /// Angeheftete Sessions (oben in der Liste).
     pub pinned_sessions: Vec<String>,
+    /// Beim Beenden offene Tabs (Session-IDs) und der aktive Tab, werden beim Start wieder geöffnet.
+    pub open_tabs: Vec<String>,
+    pub active_tab: Option<String>,
     /// Archivierte Sessions (aus der Liste ausgeblendet, im Archiv sichtbar).
     pub archived_sessions: Vec<String>,
     /// Windows-Benachrichtigung, wenn Claude fertig ist oder fragt (Fenster im Hintergrund).
@@ -91,6 +94,8 @@ impl Default for Settings {
             hidden_sessions: Vec::new(),
             default_effort: None,
             pinned_sessions: Vec::new(),
+            open_tabs: Vec::new(),
+            active_tab: None,
             archived_sessions: Vec::new(),
             notifications: true,
             tray_icon: true,
@@ -247,3 +252,4 @@ mod tests {
 // change 010 - Einstellung auto_titles
 // change 011 - keybindings fuer frei belegbare Tastenkuerzel
 // change 012 - eigene Anbieter-URL und Modell-Cache je Anbieter
+// change 013 - Offene Tabs und aktiver Tab fuer den naechsten Start

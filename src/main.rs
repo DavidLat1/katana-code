@@ -6,6 +6,8 @@ mod git;
 mod store;
 mod ui;
 mod skills;
+mod proc_job;
+mod update;
 
 use crate::core::*;
 use crate::git::{ops, repo};
@@ -16,6 +18,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    // nach einem Update: auf die alte Instanz warten und deren EXE aufräumen
+    update::after_start();
     let s = Settings::load();
     // OpenGL braucht rund ein Drittel des Arbeitsspeichers von DX12 (gemessen ~126 MB statt ~340 MB).
     // Klappt OpenGL nicht, startet die App mit DX12 neu.
@@ -135,6 +139,10 @@ enum GitMsg {
     Agents(Vec<settings_view::AgentStatus>),
     /// Installierte Abo-CLIs (schnelle Suche beim Start).
     AgentsFound(Vec<BackendKind>),
+    /// Releases von GitHub (true = von Hand geprüft).
+    Releases(Result<Vec<update::Release>, String>, bool),
+    UpdateProgress(f32),
+    UpdateDownloaded(Result<PathBuf, String>),
 }
 
 const CHAT_PROMPT: &str = "You are in chat mode: a general conversation that is not tied to a code project. Answer directly and helpfully. Do not create or modify files.";
@@ -226,6 +234,8 @@ impl App {
         app.check_cli();
         app.refresh_providers();
         app.find_agents();
+        app.check_updates(false);
+        app.restore_tabs();
         app.switch_context();
         app
     }
@@ -290,6 +300,18 @@ impl App {
     /// Does a session belong to the current sidebar context (Chat, or Code + current project)?
     fn matches_ctx(&self, cwd: &std::path::Path, chat_only: bool) -> bool {
         if self.settings.code_mode { !chat_only && self.project().map_or(true, |p| sidebar::same_path(cwd, &p)) } else { chat_only }
+    }
+
+    /// Tabs vom letzten Mal wieder öffnen (ohne CLI-Prozess; der startet erst beim Senden).
+    fn restore_tabs(&mut self) {
+        let ids = std::mem::take(&mut self.settings.open_tabs);
+        let active = self.settings.active_tab.take();
+        for id in &ids {
+            if id.starts_with("cli:") || self.store.has(id) { self.open_saved(id); }
+        }
+        let want = active.and_then(|a| self.live_index(&a)).or_else(|| (!self.live.is_empty()).then(|| self.live.len() - 1));
+        if let Some(i) = want { self.activate_tab(i); }
+        self.settings.open_tabs = ids;
     }
 
     /// After a mode/project change: show the newest session of that context, or start a fresh one.
@@ -417,6 +439,15 @@ impl App {
         self.side.view = sidebar::View::Chat;
         self.input.focus_next = true;
         self.quick_at = None;
+    }
+
+    /// Tab verschieben: Session von Index `from` an die Stelle von `to` (aktive Session bleibt aktiv).
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.live.len() || to >= self.live.len() { return; }
+        let active_id = self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.id.clone());
+        let l = self.live.remove(from);
+        self.live.insert(to, l);
+        self.active = active_id.and_then(|id| self.live.iter().position(|l| l.rec.id == id));
     }
 
     /// Tab schließen: speichert, beendet den CLI-Prozess und wechselt zum Nachbarn.
@@ -690,6 +721,32 @@ impl App {
                 .map(|k| match k { Kind::Codex => BackendKind::CodexCli, Kind::Antigravity => BackendKind::Antigravity })
                 .collect();
             let _ = tx.send(GitMsg::AgentsFound(found));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Einmal beim Start (und auf Wunsch) die Releases auf GitHub abfragen.
+    fn check_updates(&mut self, manual: bool) {
+        self.set_view.checking_updates = true;
+        let (tx, ctx) = (self.git_tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let r = update::fetch_releases().await;
+            let _ = tx.send(GitMsg::Releases(r, manual));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Neue Version herunterladen; danach wird die EXE getauscht und neu gestartet.
+    fn install_update(&mut self) {
+        let Some(Ok(list)) = &self.set_view.releases else { return };
+        let Some((url, size)) = update::newer(list).and_then(|r| r.asset.clone()) else { return };
+        self.set_view.update_progress = Some(0.0);
+        self.set_view.update_error = None;
+        let (tx, ctx) = (self.git_tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let (tx2, ctx2) = (tx.clone(), ctx.clone());
+            let r = update::download(&url, size, move |f| { let _ = tx2.send(GitMsg::UpdateProgress(f)); ctx2.request_repaint(); }).await;
+            let _ = tx.send(GitMsg::UpdateDownloaded(r));
             ctx.request_repaint();
         });
     }
@@ -1228,6 +1285,7 @@ impl App {
                         let c = ops::suggest_commit_message_context(&cwd)?;
                         let mut ch = ops::command("claude", &cwd).args(["-p", "--model", "haiku"])
                             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+                        crate::proc_job::adopt_std(&ch);
                         let prompt = format!("Schreibe eine kurze Git-Commit-Nachricht (Betreff max. 72 Zeichen, optional kurzer Body) für diese Änderungen. Antworte nur mit der Nachricht.\n\n{c}");
                         ch.stdin.take().unwrap().write_all(prompt.as_bytes())?;
                         let o = ch.wait_with_output()?;
@@ -1297,6 +1355,35 @@ impl App {
                     self.agents = list.iter().filter(|a| a.version.is_ok()).map(|a| match a.kind { backend::agent_cli::Kind::Codex => BackendKind::CodexCli, backend::agent_cli::Kind::Antigravity => BackendKind::Antigravity }).collect();
                     if self.agents.contains(&BackendKind::Antigravity) && !self.settings.provider_models.contains_key("agy") { self.fetch_provider_models("agy".into()); }
                     self.set_view.agents = Some(list);
+                }
+                GitMsg::Releases(r, manual) => {
+                    self.set_view.checking_updates = false;
+                    let ctx = self.ctx.clone();
+                    if let Ok(list) = &r {
+                        if let Some(n) = update::newer(list) {
+                            let msg = format!("{} {} – {}", crate::ui::i18n::t("Neue Version", "New version"), n.tag, crate::ui::i18n::t("Einstellungen → Über → Jetzt aktualisieren", "Settings → About → Update now"));
+                            self.toasts.info(&ctx, msg.clone());
+                            if self.settings.notifications { ui::tray::notify("Katana Code", &msg); }
+                        } else if manual {
+                            self.toasts.info(&ctx, crate::ui::i18n::t("Katana Code ist aktuell", "Katana Code is up to date"));
+                        }
+                    } else if manual {
+                        if let Err(e) = &r { self.toasts.error(&ctx, e.clone()); }
+                    }
+                    // ein Fehler beim stillen Start-Check überschreibt keine schon geladene Liste
+                    if r.is_ok() || manual || self.set_view.releases.is_none() { self.set_view.releases = Some(r); }
+                }
+                GitMsg::UpdateProgress(f) => if self.set_view.update_progress.is_some() { self.set_view.update_progress = Some(f) },
+                GitMsg::UpdateDownloaded(r) => {
+                    let ctx = self.ctx.clone();
+                    match r.and_then(|p| update::install_and_restart(&p)) {
+                        Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => {
+                            self.set_view.update_progress = None;
+                            self.set_view.update_error = Some(format!("{}: {e}", crate::ui::i18n::t("Update fehlgeschlagen", "Update failed")));
+                            self.toasts.error(&ctx, crate::ui::i18n::t("Update fehlgeschlagen", "Update failed"));
+                        }
+                    }
                 }
                 GitMsg::AgentsFound(found) => {
                     if self.set_view.agents.is_none() { self.agents = found; }
@@ -1432,6 +1519,16 @@ impl eframe::App for App {
             top_actions.push(titlebar::TitleAction::SelectTab(n));
         }
         if k_close_tab { if let Some(n) = active_tab { top_actions.push(titlebar::TitleAction::CloseTab(n)); } }
+        // Strg+1 … Strg+8: Tab an dieser Stelle, Strg+9: letzter Tab (wie im Browser)
+        if !capturing && tab_idx.len() >= 2 {
+            use egui::Key::*;
+            let keys = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
+            let hit = ui.input_mut(|i| keys.iter().position(|k| i.consume_key(egui::Modifiers::COMMAND, *k)));
+            if let Some(k) = hit {
+                let n = if k == 8 { tab_idx.len() - 1 } else { k };
+                if n < tab_idx.len() { top_actions.push(titlebar::TitleAction::SelectTab(n)); }
+            }
+        }
 
         let mut pick = k_open;
         for a in top_actions {
@@ -1439,6 +1536,7 @@ impl eframe::App for App {
                 titlebar::TitleAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
                 titlebar::TitleAction::SelectTab(n) => if let Some(&i) = tab_idx.get(n) { self.activate_tab(i) },
                 titlebar::TitleAction::CloseTab(n) => if let Some(&i) = tab_idx.get(n) { self.close_tab(i) },
+                titlebar::TitleAction::MoveTab(a, b) => if let (Some(&i), Some(&j)) = (tab_idx.get(a), tab_idx.get(b)) { self.move_tab(i, j) },
                 titlebar::TitleAction::NewTab => self.new_session(),
             }
         }
@@ -1696,6 +1794,9 @@ impl eframe::App for App {
                 settings_view::SettingsAction::DeleteProviderKey(id) => { providers::delete_key(&id); self.settings.provider_models.remove(&id); self.set_view.provider_test.remove(&id); self.refresh_providers(); self.settings_dirty = true; }
                 settings_view::SettingsAction::TestProvider(id) => self.fetch_provider_models(id),
                 settings_view::SettingsAction::CheckAgents => self.check_agents(),
+                settings_view::SettingsAction::CheckUpdates => self.check_updates(true),
+                settings_view::SettingsAction::InstallUpdate => self.install_update(),
+                settings_view::SettingsAction::OpenUrl(u) => { let _ = std::process::Command::new("explorer").arg(u).spawn(); }
                 settings_view::SettingsAction::LoginAgent(k) => {
                     if let Err(e) = backend::agent_cli::open_login(k) { self.toasts.error(ui.ctx(), e); }
                     else { self.toasts.info(ui.ctx(), t("Anmeldung im Konsolenfenster abschließen, dann „Status prüfen“.", "Finish signing in in the console window, then click Check status.")); }
@@ -1838,6 +1939,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // offene Tabs merken (Sessions mit Inhalt werden gleich gespeichert), beim nächsten Start wieder öffnen
+        self.settings.open_tabs = self.live.iter().filter(|l| !l.rec.blocks.is_empty()).map(|l| l.rec.id.clone()).collect();
+        self.settings.active_tab = self.active.and_then(|i| self.live.get(i)).filter(|l| !l.rec.blocks.is_empty()).map(|l| l.rec.id.clone());
         for l in &mut self.live {
             if let Some(h) = l.handle.take() { let _ = h.cmd_tx.send(BackendCmd::Shutdown); }
             if !l.rec.blocks.is_empty() { let _ = self.store.save(&l.rec); }
@@ -1915,3 +2019,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 036 - Skills: Claude CLI fuehrt eigene Skills aus, Desktop-Skills und andere Modelle bekommen die SKILL.md im Prompt, Skills im Hintergrund eingelesen
 // change 037 - Projekte und Anheften: neue Session in einem Projekt, Chat-Ordner-Sessions als Chats
 // change 038 - Performance: OpenGL-Renderer mit DX12-Fallback, keine System-Schriftsuche, CJK-Schriften bei Bedarf, Codex/Antigravity beim Start nur im PATH suchen, CLI-Verlauf mit Cache, seltener im Hintergrund
+// change 039 - Tabs verschieben, Strg+1 bis 9, offene Tabs beim Start wiederherstellen, Update-Pruefung beim Start und Update in der App, Kindprozesse im Job-Objekt

@@ -62,6 +62,7 @@ pub fn ask_once(cwd: &std::path::Path, prompt: &str) -> anyhow::Result<String> {
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
     let mut ch = cmd.spawn()?;
+    crate::proc_job::adopt_std(&ch);
     ch.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?.write_all(prompt.as_bytes())?;
     let o = ch.wait_with_output()?;
     anyhow::ensure!(o.status.success(), "claude -p fehlgeschlagen");
@@ -80,6 +81,7 @@ pub fn query_usage_once(cwd: &std::path::Path) -> anyhow::Result<Vec<RateLimitIn
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
     let mut ch = cmd.spawn()?;
+    crate::proc_job::adopt_std(&ch);
     let mut stdin = ch.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?;
     let stdout = ch.stdout.take().ok_or_else(|| anyhow::anyhow!("stdout"))?;
     stdin.write_all(control_request_line("ku_init", "initialize", json!({})).as_bytes())?;
@@ -513,6 +515,7 @@ fn start(cfg: &SessionConfig, resume: Option<&str>, gen_id: u64, tx: mpsc::Sende
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn()?;
+    crate::proc_job::adopt_tokio(&child);
     let stdin = child.stdin.take().expect("stdin piped");
     let stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
@@ -990,3 +993,4 @@ mod tests {
 // change 006 - ask_once: einmalige Haiku-Anfrage ohne Werkzeuge und ohne gespeicherte Session
 // change 007 - query_usage_once: Abo-Limits ohne offene Session über kurzlebige CLI abfragen - nur initialize und get_usage, Timeout 30 s
 // change 008 - Limit- und Titel-Abfrage im schlanken Modus: restricted, ohne Slash-Befehle
+// change 009 - Claude CLI im Job-Objekt: endet mit der App samt MCP-Servern

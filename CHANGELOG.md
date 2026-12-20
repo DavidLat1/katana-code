@@ -7,6 +7,22 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-20
+
+### Added
+- Updates inside the app: Katana checks GitHub once at startup and shows a notice when a new version is out. Settings → About lists all releases with their changelog, and Update now downloads the new version, swaps it in place and restarts – no manual download needed anymore. Open tabs are kept. This works from this version on; 0.3.2 has to be updated by hand once.
+- Open tabs come back after a restart, including the active one.
+- Drag tabs to reorder them.
+- `Ctrl+1` … `Ctrl+8` jump to the tab at that position, `Ctrl+9` to the last tab.
+- The EXE carries the Katana logo, so a pinned taskbar shortcut and Explorer show it, plus product name and version in the file details.
+
+### Changed
+- The composer grows with longer messages up to half the window height before it scrolls.
+- Closing the app ends every Claude session it started, including everything those started (MCP servers, language servers, shell commands), also after a crash. The same applies to Codex and Antigravity.
+
+### Fixed
+- Closing another tab with its × while a different tab is active works reliably. The × used to flicker away under the pointer, so the click selected the tab instead.
+
 ## [0.3.2] - 2026-12-20
 
 ### Added

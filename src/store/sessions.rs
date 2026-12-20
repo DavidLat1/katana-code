@@ -140,6 +140,8 @@ impl Store {
 
     fn path(&self, id: &str) -> PathBuf { self.dir.join(format!("{id}.json")) }
     fn meta_path(&self, id: &str) -> PathBuf { self.dir.join(format!("{id}.meta")) }
+    /// Gibt es eine lokal gespeicherte Session mit dieser ID?
+    pub fn has(&self, id: &str) -> bool { self.path(id).exists() }
 
     /// Atomar speichern (Session + Meta). Fuer die UI: debounced aufrufen (z.B. alle 1-2 s bei Aenderung).
     pub fn save(&self, rec: &SessionRecord) -> anyhow::Result<()> {
@@ -551,3 +553,4 @@ mod tests {
 // change 005 - Turn-Statistik
 // change 006 - has_auto_title, title_prompt und clean_title fuer automatische Titel per Haiku
 // change 007 - CLI-Index mit Cache je Datei: Titel und cwd nur einmal lesen
+// change 008 - Store::has fuer gespeicherte Sessions

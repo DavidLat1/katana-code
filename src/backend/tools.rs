@@ -212,6 +212,7 @@ async fn bash(input: &Value, ctx: &ToolCtx) -> ToolOutput {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(format!("Start fehlgeschlagen: {e}")),
     };
+    crate::proc_job::adopt_tokio(&child);
     let (so, se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let work = async { tokio::join!(read_capped(so, 1 << 20), read_capped(se, 1 << 20), child.wait()) };
     match tokio::time::timeout(Duration::from_millis(timeout_ms), work).await {
@@ -552,3 +553,4 @@ mod tests {
 // change 002 - Security: Zugangsdaten-Pfade (Claude Login, SSH, gh, App-Daten) fuer alle Tools gesperrt - auch Glob und Grep
 // change 003 - echte ~/.claude/.credentials.json immer sperren, auch wenn KATANA_CLAUDE_DIR umgebogen ist
 // change 004 - Modi Auto und DontAsk fuer das API-Backend
+// change 005 - Befehle im Job-Objekt: enden mit der App

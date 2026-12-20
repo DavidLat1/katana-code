@@ -27,6 +27,11 @@ pub struct SettingsState {
     /// Status der Abo-CLIs (Codex, Antigravity): Version, Anmeldung, Kontingent. None = noch nicht geprüft.
     pub agents: Option<Vec<AgentStatus>>,
     agents_requested: bool,
+    /// Releases von GitHub (None = noch nicht geladen) und Stand eines laufenden Updates.
+    pub releases: Option<Result<Vec<crate::update::Release>, String>>,
+    pub checking_updates: bool,
+    pub update_progress: Option<f32>,
+    pub update_error: Option<String>,
     /// Gewählte Unterseite.
     pub page: Page,
 }
@@ -57,6 +62,73 @@ pub enum SettingsAction {
     SaveProviderKey(String, String),
     DeleteProviderKey(String),
     TestProvider(String),
+    CheckUpdates,
+    InstallUpdate,
+    OpenUrl(String),
+}
+
+/// Updates: Stand, Knopf zum Aktualisieren mit Fortschritt, Liste der Releases mit Changelog.
+fn about_updates(ui: &mut egui::Ui, st: &mut SettingsState, a: &mut Vec<SettingsAction>) {
+    let p = theme::pal_ui(ui);
+    let releases = match &st.releases {
+        None => {
+            ui.horizontal(|ui| { ui.spinner(); ui.label(t("Suche nach Updates …", "Checking for updates …")); });
+            return;
+        }
+        Some(Err(e)) => {
+            row(ui, t("Updates konnten nicht geprüft werden", "Could not check for updates"), e, |ui| {
+                if ui.button(t("Erneut prüfen", "Check again")).clicked() { a.push(SettingsAction::CheckUpdates); }
+            });
+            return;
+        }
+        Some(Ok(r)) => r.clone(),
+    };
+    match crate::update::newer(&releases) {
+        Some(n) => {
+            let title = format!("{} {} {}", t("Neue Version", "New version"), n.tag, t("verfügbar", "available"));
+            let hint = t("Wird heruntergeladen, ersetzt diese Version und startet die App neu. Offene Tabs bleiben erhalten.",
+                "Downloads, replaces this version and restarts the app. Open tabs are kept.");
+            row(ui, &title, hint, |ui| {
+                match st.update_progress {
+                    Some(f) => { ui.add(egui::ProgressBar::new(f).desired_width(160.0).show_percentage()); }
+                    None => {
+                        let b = egui::Button::new(RichText::new(t("Jetzt aktualisieren", "Update now")).color(p.accent_text)).fill(p.accent);
+                        if ui.add(b).clicked() { a.push(SettingsAction::InstallUpdate); }
+                    }
+                }
+            });
+        }
+        None => {
+            let hint = format!("{} {}", t("Du nutzt die neueste Version", "You are on the latest version"), env!("CARGO_PKG_VERSION"));
+            row(ui, t("Katana Code ist aktuell", "Katana Code is up to date"), &hint, |ui| {
+                if st.checking_updates { ui.spinner(); }
+                else if ui.button(t("Erneut prüfen", "Check again")).clicked() { a.push(SettingsAction::CheckUpdates); }
+            });
+        }
+    }
+    if let Some(e) = &st.update_error { ui.label(RichText::new(e).color(p.red).size(12.0)); }
+    ui.add_space(10.0);
+    ui.label(RichText::new(t("Releases", "Releases")).size(12.0).color(p.dim));
+    ui.add_space(4.0);
+    let cur = crate::update::current();
+    for (i, r) in releases.iter().enumerate() {
+        let is_cur = r.version() == Some(cur);
+        let is_new = r.version().is_some_and(|v| v > cur);
+        let mut head = format!("{}   {}", r.tag, r.date);
+        if is_cur { head.push_str(&format!("   · {}", t("installiert", "installed"))); }
+        if is_new { head.push_str(&format!("   · {}", t("neu", "new"))); }
+        let col = if is_new { p.accent } else if is_cur { p.text } else { p.dim };
+        egui::CollapsingHeader::new(RichText::new(head).color(col).size(13.0)).id_salt(("release", i)).default_open(i == 0 && is_new).show(ui, |ui| {
+            let notes = if r.notes.is_empty() { t("Keine Beschreibung.", "No description.").to_string() } else { r.notes.clone() };
+            for line in notes.lines() {
+                let l = line.trim_end();
+                if let Some(h) = l.strip_prefix("### ").or_else(|| l.strip_prefix("## ")) { ui.add_space(4.0); ui.label(RichText::new(h).strong().size(12.5)); }
+                else if l.is_empty() { ui.add_space(2.0); }
+                else { ui.label(RichText::new(l.replace('`', "")).size(12.5)); }
+            }
+            if !r.url.is_empty() && ui.link(t("Auf GitHub ansehen", "View on GitHub")).clicked() { a.push(SettingsAction::OpenUrl(r.url.clone())); }
+        });
+    }
 }
 
 /// Unterseiten der Einstellungen (linke Navigation).
@@ -81,13 +153,13 @@ impl Page {
             Page::Shortcuts => t("Alle Kürzel ansehen und neu belegen", "See and rebind all shortcuts"),
             Page::GitHub => t("GitHub CLI für Repos und Pull Requests", "GitHub CLI for repos and pull requests"),
             Page::Privacy => t("Gespeicherte Sessions verwalten", "Manage stored sessions"),
-            Page::About => t("Version und Datenordner", "Version and data folder"),
+            Page::About => t("Version, Updates und Datenordner", "Version, updates and data folder"),
         }
     }
 }
 
 /// Linke Navigation: eine Zeile pro Unterseite.
-fn nav(ui: &mut egui::Ui, cur: &mut Page) {
+fn nav(ui: &mut egui::Ui, cur: &mut Page, update_dot: bool) {
     let p = theme::pal_ui(ui);
     ui.add_space(18.0);
     ui.label(RichText::new(t("Einstellungen", "Settings")).family(theme::serif()).size(22.0));
@@ -99,6 +171,8 @@ fn nav(ui: &mut egui::Ui, cur: &mut Page) {
         else if r.hovered() { ui.painter().rect_filled(rect, 8, p.card_hover.gamma_multiply(0.6)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         if sel { ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 8.0), egui::vec2(3.0, 16.0)), 2, p.accent); }
         ui.painter().text(rect.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, pg.label(), egui::FontId::proportional(13.5), if sel { p.text } else { p.dim });
+        // Punkt bei „Über“, wenn eine neue Version bereitsteht
+        if update_dot && pg == Page::About { ui.painter().circle_filled(egui::pos2(rect.max.x - 16.0, rect.center().y), 4.0, p.accent); }
         if r.clicked() { *cur = pg; }
         ui.add_space(2.0);
     }
@@ -186,7 +260,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
     let pad = ((total - nav_w - content_w) / 2.0 - 10.0).clamp(12.0, 80.0);
     ui.horizontal_top(|ui| {
         ui.add_space(theme::snapped_pad(ui, pad));
-        ui.vertical(|ui| { ui.set_width(nav_w); nav(ui, &mut st.page); });
+        ui.vertical(|ui| { ui.set_width(nav_w); let dot = st.releases.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|r| crate::update::newer(r).is_some()); nav(ui, &mut st.page, dot); });
         ui.add_space(24.0);
         let page = st.page;
         egui::ScrollArea::vertical().id_salt(("settings_page", page as u8)).show(ui, |ui| {
@@ -490,7 +564,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                     ("Strg+V", "Bild aus der Zwischenablage anhängen", "Attach image from clipboard"),
                     ("↑ / ↓", "Frühere Eingaben (leeres Eingabefeld)", "Earlier prompts (empty composer)"),
                     ("1 / 2 / 3", "Antwort auf eine Rückfrage", "Answer a permission request"),
-
+                    ("Shift+Enter", "Neue Zeile im Eingabefeld", "New line in the composer"),
+                    ("Strg+1 … 8", "Zum Tab an dieser Stelle", "Go to the tab at this position"),
+                    ("Strg+9", "Zum letzten Tab", "Go to the last tab"),
                     ("Esc", "Antwort stoppen bzw. Rückfrage ablehnen", "Stop response or deny request"),
                     ("Tab", "Befehl oder @Datei vervollständigen", "Complete command or @file"),
                 ];
@@ -508,6 +584,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
                 row(ui, &format!("Katana Code {}", env!("CARGO_PKG_VERSION")), t("Daten, Sessions und Einstellungen", "Data, sessions and settings"), |ui| {
                     if ui.button(t("Datenordner öffnen", "Open data folder")).clicked() { a.push(SettingsAction::OpenDataDir); }
                 });
+            });
+            section(ui, page, Page::About, t("UPDATES", "UPDATES"), |ui| {
+                about_updates(ui, st, &mut a);
             });
             ui.add_space(30.0);
         });
@@ -528,3 +607,4 @@ pub fn show(ui: &mut egui::Ui, st: &mut SettingsState, s: &mut Settings) -> Vec<
 // change 010 - Einstellungsseite Anbieter: Status, Key speichern oder entfernen, eigene URL, Verbindung testen, Link zum Key
 // change 011 - Abo-Anmeldung fuer Codex und Antigravity: Version, Anmeldestatus, Kontingent, Anmelden-Knopf
 // change 012 - Einstellungen mit linker Navigation und Unterseiten: Allgemein, Claude, KI-Anbieter, Nutzung, Tastenkuerzel, GitHub, Datenschutz, Ueber
+// change 013 - Ueber: Update-Status, Jetzt aktualisieren mit Fortschritt, Release-Liste mit Changelog, Punkt in der Navigation, neue feste Kuerzel

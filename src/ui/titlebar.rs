@@ -12,6 +12,8 @@ pub enum TitleAction {
     /// Tab gewählt (Index in der übergebenen Tab-Liste).
     SelectTab(usize),
     CloseTab(usize),
+    /// Tab von Position a nach b verschoben.
+    MoveTab(usize, usize),
     NewTab,
 }
 
@@ -27,6 +29,7 @@ pub struct TabInfo {
 const TAB_H: f32 = 30.0;
 
 /// Tab-Leiste zwischen `x0` und `x1`. Gibt die gewählte Aktion zurück.
+/// Tabs lassen sich per Ziehen verschieben; das Kreuz gehört zu jedem Tab unter der Maus.
 fn tab_strip(ui: &mut egui::Ui, x0: f32, x1: f32, cy: f32, tabs: &[TabInfo], active: Option<usize>, actions: &mut Vec<TitleAction>) {
     let p = pal_ui(ui);
     let plus_w = 30.0;
@@ -34,55 +37,58 @@ fn tab_strip(ui: &mut egui::Ui, x0: f32, x1: f32, cy: f32, tabs: &[TabInfo], act
     let w = (avail / tabs.len() as f32).clamp(64.0, 210.0);
     let font = egui::FontId::proportional(12.5);
     let now = ui.ctx().input(|i| i.time);
-    let mut x = x0;
+    let drag_id = ui.make_persistent_id("tab_drag");
+    // gezogener Tab: (Index, Versatz des Zeigers zur linken Tabkante)
+    let dragging: Option<(usize, f32)> = ui.data(|d| d.get_temp(drag_id));
+    let pointer = ui.ctx().pointer_latest_pos();
+    // Zielposition des gezogenen Tabs aus der Zeigerposition
+    let target = dragging.zip(pointer).map(|((_, off), pp)| (((pp.x - off - x0) / w).round().clamp(0.0, (tabs.len() - 1) as f32)) as usize);
+    let slot_of = |n: usize| -> usize {
+        match (dragging, target) {
+            (Some((from, _)), Some(to)) if n != from => {
+                if from < to && n > from && n <= to { n - 1 } else if to < from && n >= to && n < from { n + 1 } else { n }
+            }
+            (Some((from, _)), Some(to)) if n == from => to,
+            _ => n,
+        }
+    };
+    let mut drawn_drag: Option<(usize, Rect)> = None;
+    let mut resps: Vec<egui::Response> = Vec::with_capacity(tabs.len());
     for (n, tab) in tabs.iter().enumerate() {
-        let rect = Rect::from_min_size(pos2(x, cy - TAB_H / 2.0), vec2(w - 4.0, TAB_H));
-        let r = ui.interact(rect, ui.scope_id().with(("tab", n)), Sense::click());
-        let is_active = active == Some(n);
-        let hover = r.hovered();
-        if is_active { ui.painter().rect_filled(rect, 8, p.card); }
-        else if hover { ui.painter().rect_filled(rect, 8, p.card_hover.gamma_multiply(0.6)); }
-        // Status links: arbeitet (pulsierender Punkt), wartet (gelb), sonst Chat/Code-Kürzel
-        let mut tx = rect.min.x + 12.0;
-        let dot_c = pos2(rect.min.x + 13.0, rect.center().y);
-        if tab.waiting {
-            ui.painter().circle_filled(dot_c, 3.5, p.yellow);
-            tx += 10.0;
-        } else if tab.running {
-            let a = 0.45 + 0.55 * ((now * 3.0).sin() as f32 * 0.5 + 0.5);
-            ui.painter().circle_filled(dot_c, 3.5, p.accent.gamma_multiply(a));
-            tx += 10.0;
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
-        }
-        let close_w = if hover || is_active { 22.0 } else { 6.0 };
-        let max_text = (rect.max.x - close_w - tx - 4.0).max(10.0);
-        let col = if is_active { p.text } else { p.dim };
-        let mut title = tab.title.clone();
-        let mut g = ui.painter().layout_no_wrap(title.clone(), font.clone(), col);
-        while g.size().x > max_text && title.chars().count() > 2 {
-            title = title.chars().take(title.chars().count().saturating_sub(2)).collect::<String>().trim_end().to_string() + "…";
-            title = title.trim_end_matches("……").to_string();
-            g = ui.painter().layout_no_wrap(title.clone(), font.clone(), col);
-        }
-        ui.painter().galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, col);
-        // Schließen-Knopf
-        let mut close_hit = false;
-        if hover || is_active {
-            let c = pos2(rect.max.x - 13.0, rect.center().y);
-            let cr = Rect::from_center_size(c, vec2(18.0, 18.0));
-            let cresp = ui.interact(cr, ui.scope_id().with(("tab_close", n)), Sense::click());
-            if cresp.hovered() { ui.painter().rect_filled(cr, 5, p.card_hover); }
-            glyph_close(ui.painter(), c, if cresp.hovered() { p.text } else { p.dim });
-            if cresp.clicked() { close_hit = true; actions.push(TitleAction::CloseTab(n)); }
-            cresp.on_hover_text(t_close());
-        }
-        if !close_hit {
-            if r.clicked() { actions.push(TitleAction::SelectTab(n)); }
-            if r.middle_clicked() { actions.push(TitleAction::CloseTab(n)); }
-        }
-        r.on_hover_text(format!("{}{}", tab.title, if tab.chat { " · Chat" } else { "" }));
-        x += w;
+        let home = Rect::from_min_size(pos2(x0 + n as f32 * w, cy - TAB_H / 2.0), vec2(w - 4.0, TAB_H));
+        let r = ui.interact(home, ui.scope_id().with(("tab", n)), Sense::click_and_drag());
+        resps.push(r.clone());
+        // Darstellung: Nachbarn rutschen weich in ihre neue Lücke, der gezogene Tab folgt dem Zeiger
+        let slot_x = x0 + slot_of(n) as f32 * w;
+        let ax = ui.ctx().animate_value_with_time(ui.scope_id().with(("tab_x", n)), slot_x, 0.12);
+        let is_dragged = dragging.is_some_and(|(f, _)| f == n);
+        let rect = if is_dragged {
+            let (_, off) = dragging.unwrap_or((n, 0.0));
+            let x = pointer.map_or(home.min.x, |pp| (pp.x - off).clamp(x0, x0 + (tabs.len() - 1) as f32 * w));
+            Rect::from_min_size(pos2(x, home.min.y), home.size())
+        } else { Rect::from_min_size(pos2(ax, home.min.y), home.size()) };
+        if is_dragged { drawn_drag = Some((n, rect)); continue; }
+        paint_tab(ui, rect, tab, n, active == Some(n), now, &font, actions, &r);
     }
+    // gezogener Tab zuletzt (liegt oben)
+    if let Some((n, rect)) = drawn_drag {
+        let r = ui.interact(rect, ui.scope_id().with(("tab_dragged", n)), Sense::hover());
+        ui.painter().rect_filled(rect.translate(vec2(0.0, 1.5)), 8, Color32::from_black_alpha(50));
+        paint_tab(ui, rect, &tabs[n], n, true, now, &font, &mut Vec::new(), &r);
+    }
+    // Ziehen starten und beenden
+    for (n, r) in resps.iter().enumerate() {
+        let home = Rect::from_min_size(pos2(x0 + n as f32 * w, cy - TAB_H / 2.0), vec2(w - 4.0, TAB_H));
+        if r.drag_started() {
+            if let Some(pp) = r.interact_pointer_pos() { ui.data_mut(|d| d.insert_temp(drag_id, (n, pp.x - home.min.x))); }
+        }
+        if r.drag_stopped() {
+            if let (Some((from, _)), Some(to)) = (dragging, target) { if from != to { actions.push(TitleAction::MoveTab(from, to)); } }
+            ui.data_mut(|d| d.remove::<(usize, f32)>(drag_id));
+        }
+    }
+    if dragging.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); ui.ctx().request_repaint(); }
+    let x = x0 + tabs.len() as f32 * w;
     // Neuer Tab
     let pr = Rect::from_center_size(pos2(x + plus_w / 2.0, cy), vec2(26.0, 26.0));
     let resp = ui.interact(pr, ui.scope_id().with("tab_new"), Sense::click());
@@ -92,6 +98,55 @@ fn tab_strip(ui: &mut egui::Ui, x0: f32, x1: f32, cy: f32, tabs: &[TabInfo], act
     ui.painter().line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], s);
     ui.painter().line_segment([c + vec2(0.0, -5.0), c + vec2(0.0, 5.0)], s);
     if resp.on_hover_text(t("Neue Session", "New session")).clicked() { actions.push(TitleAction::NewTab); }
+}
+
+/// Einen Tab zeichnen und Klicks auswerten (Kreuz, Mittelklick, Auswahl).
+#[allow(clippy::too_many_arguments)]
+fn paint_tab(ui: &mut egui::Ui, rect: Rect, tab: &TabInfo, n: usize, is_active: bool, now: f64, font: &egui::FontId, actions: &mut Vec<TitleAction>, r: &egui::Response) {
+    let p = pal_ui(ui);
+    // Zeiger über dem Tab (auch wenn er gerade auf dem Kreuz liegt, das den Tab sonst „verdeckt“)
+    let hover = ui.rect_contains_pointer(rect);
+    if is_active { ui.painter().rect_filled(rect, 8, p.card); }
+    else if hover { ui.painter().rect_filled(rect, 8, p.card_hover.gamma_multiply(0.6)); }
+    // Status links: arbeitet (pulsierender Punkt), wartet (gelb)
+    let mut tx = rect.min.x + 12.0;
+    let dot_c = pos2(rect.min.x + 13.0, rect.center().y);
+    if tab.waiting {
+        ui.painter().circle_filled(dot_c, 3.5, p.yellow);
+        tx += 10.0;
+    } else if tab.running {
+        let a = 0.45 + 0.55 * ((now * 3.0).sin() as f32 * 0.5 + 0.5);
+        ui.painter().circle_filled(dot_c, 3.5, p.accent.gamma_multiply(a));
+        tx += 10.0;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    }
+    let close_w = if hover || is_active { 22.0 } else { 6.0 };
+    let max_text = (rect.max.x - close_w - tx - 4.0).max(10.0);
+    let col = if is_active { p.text } else { p.dim };
+    let mut title = tab.title.clone();
+    let mut g = ui.painter().layout_no_wrap(title.clone(), font.clone(), col);
+    while g.size().x > max_text && title.chars().count() > 2 {
+        title = title.chars().take(title.chars().count().saturating_sub(2)).collect::<String>().trim_end().to_string() + "…";
+        title = title.trim_end_matches("……").to_string();
+        g = ui.painter().layout_no_wrap(title.clone(), font.clone(), col);
+    }
+    ui.painter().galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, col);
+    // Schließen-Knopf: bei jedem Tab unter der Maus und beim aktiven Tab
+    let mut close_hit = false;
+    if hover || is_active {
+        let c = pos2(rect.max.x - 13.0, rect.center().y);
+        let cr = Rect::from_center_size(c, vec2(18.0, 18.0));
+        let cresp = ui.interact(cr, ui.scope_id().with(("tab_close", n)), Sense::click());
+        if cresp.hovered() { ui.painter().rect_filled(cr, 5, p.card_hover); }
+        glyph_close(ui.painter(), c, if cresp.hovered() { p.text } else { p.dim });
+        if cresp.clicked() { close_hit = true; actions.push(TitleAction::CloseTab(n)); }
+        cresp.on_hover_text(t_close());
+    }
+    if !close_hit {
+        if r.clicked() { actions.push(TitleAction::SelectTab(n)); }
+        if r.middle_clicked() { actions.push(TitleAction::CloseTab(n)); }
+    }
+    r.clone().on_hover_text(format!("{}{}", tab.title, if tab.chat { " · Chat" } else { "" }));
 }
 
 fn t_close() -> &'static str { t("Tab schließen (Mittelklick)", "Close tab (middle click)") }
@@ -204,3 +259,4 @@ pub fn top_bar(ui: &mut egui::Ui, title: &str, subtitle: &str, sidebar_open: boo
 // change 001 - titlebar.rs: macOS-Titelleiste mit Ampel-Punkten, Drag, Projektwahl
 // change 002 - Ampel-Punkte mit echten macOS-Vektor-Icons, grau bei inaktivem Fenster, Seitenleisten-Icon, Projektwahl in die Seitenleiste verschoben
 // change 003 - Tabs in der Titelleiste ab zwei offenen Sessions: Status-Punkt, Schliessen per Klick oder Mittelklick, Plus fuer neue Session
+// change 004 - Tabs: Kreuz bei jedem Tab unter der Maus klickbar - flackerte vorher, Tabs per Ziehen verschieben

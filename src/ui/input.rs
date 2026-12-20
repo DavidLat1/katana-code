@@ -787,7 +787,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut InputState, info: &InputInfo) -> Vec<Inp
         ui.set_width(ui.available_width());
         let hint = if info.running { t("Weiterschreiben – die Nachricht wird nach dieser Antwort gesendet …", "Keep typing – sent after this answer …") }
             else if info.chat_only { t("Schreib Claude eine Nachricht …", "Message Claude …") } else { t("Was soll Claude bauen? / für Befehle, @ für Dateien", "What should Claude build? / for commands, @ for files") };
-        let out = egui::ScrollArea::vertical().max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
+        // Eingabefeld wächst mit dem Text bis etwa zur halben Fensterhöhe, danach scrollt es
+        let grow_max = (ui.ctx().content_rect().height() * 0.5).max(220.0);
+        let out = egui::ScrollArea::vertical().max_height(grow_max).stick_to_bottom(true).show(ui, |ui| {
             egui::TextEdit::multiline(&mut st.text)
                 .id(edit_id)
                 .lock_focus(true)
@@ -960,3 +962,4 @@ mod walk_tests {
 // change 014 - Modus-Auswahl aus dem Plus-Menue entfernt: doppelt zum Modus-Chip
 // change 015 - Skills im Slash-Menue: Claude CLI und Claude Desktop App mit Herkunft und Beschreibung, lange Beschreibungen gekuerzt mit Tooltip
 // change 016 - Eingabetext meldet CJK-Zeichen fuer das Nachladen der Schriften
+// change 017 - Eingabefeld waechst bis zur halben Fensterhoehe
