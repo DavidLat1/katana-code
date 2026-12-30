@@ -675,10 +675,11 @@ mod tests {
             time += 0.05;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 800.0))), time: Some(time), events, ..Default::default() };
             let mut out = vec![];
-            let full = ctx.run_ui(raw, |ui| {
+            let mut full = ctx.run_ui(raw, |ui| {
                 let inp = SidebarInput { sessions, active: None, code_mode: true, project: Some(&project), recent: &[], maximized: false, limits: &[] };
                 out.extend(show(ui, st, &inp));
             });
+            full.textures_delta.clear(); // ohne Fenster gibt es niemanden, der die Texturen hochlädt
             // Position der gesuchten Zeile aus dem gezeichneten Text
             let at = full.shapes.iter().find_map(|c| match &c.shape {
                 egui::Shape::Text(t) if t.galley.text() == find => Some(t.pos + vec2(5.0, 5.0)),
@@ -749,3 +750,4 @@ mod tests {
 // change 007 - Footer: nur noch eine Trennlinie - Panel-Separator abgeschaltet
 // change 008 - Projekte wie in der Claude Code App: aufklappbare Projektordner mit Sessions, Plus fuer neue Session, Anheften-Knopf an jeder Zeile
 // change 009 - Sessions per Drag and Drop in andere Ordner, ohne Ordner oder zu den Angehefteten ziehen, dazu Eintraege im Drei-Punkte-Menue
+// change 010 - Test: Texturdaten nach jedem Bild leeren, sonst bricht der Debug-Build von egui ab
