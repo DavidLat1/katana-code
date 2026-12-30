@@ -51,6 +51,9 @@ pub struct Settings {
     pub active_tab: Option<String>,
     /// Archivierte Sessions (aus der Liste ausgeblendet, im Archiv sichtbar).
     pub archived_sessions: Vec<String>,
+    /// Per Drag and Drop verschobene Sessions: ID -> Ordner in der Seitenleiste (None = ohne Ordner).
+    /// Nur Einordnung, das Arbeitsverzeichnis der Session bleibt unverändert.
+    pub session_folders: std::collections::BTreeMap<String, Option<PathBuf>>,
     /// Windows-Benachrichtigung, wenn Claude fertig ist oder fragt (Fenster im Hintergrund).
     pub notifications: bool,
     /// Tray-Symbol mit Status.
@@ -97,6 +100,7 @@ impl Default for Settings {
             open_tabs: Vec::new(),
             active_tab: None,
             archived_sessions: Vec::new(),
+            session_folders: Default::default(),
             notifications: true,
             tray_icon: true,
             setup_dismissed: false,
@@ -253,3 +257,4 @@ mod tests {
 // change 011 - keybindings fuer frei belegbare Tastenkuerzel
 // change 012 - eigene Anbieter-URL und Modell-Cache je Anbieter
 // change 013 - Offene Tabs und aktiver Tab fuer den naechsten Start
+// change 014 - Ordner-Zuordnung verschobener Sessions

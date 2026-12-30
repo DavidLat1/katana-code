@@ -16,6 +16,8 @@ pub struct SessionItem {
     pub id: String,
     pub title: String,
     pub cwd: PathBuf,
+    /// Ordner in der Seitenleiste (normal = cwd, nach dem Verschieben ein anderer, None = ohne Ordner).
+    pub folder: Option<PathBuf>,
     pub updated_unix: u64,
     pub running: bool,
     pub tokens: u64,
@@ -46,6 +48,9 @@ impl DateGroup {
 }
 
 impl SessionItem {
+    fn in_folder(&self, d: &Path) -> bool { self.folder.as_deref().is_some_and(|f| same_path(f, d)) }
+    /// Liegt die Session nicht (mehr) in ihrem eigenen Projektordner?
+    fn moved(&self) -> bool { !self.in_folder(&self.cwd) }
     pub fn project(&self) -> String { project_name(&self.cwd) }
 }
 
@@ -72,6 +77,30 @@ pub enum SidebarAction {
     Archive(String, bool),
     /// Neue Session in diesem Projekt starten.
     NewSessionIn(PathBuf),
+    /// Session in der Seitenleiste einordnen (None = ohne Ordner).
+    MoveToFolder(String, Option<PathBuf>),
+    /// Session zurück in ihren eigenen Projektordner.
+    ResetFolder(String),
+}
+
+/// Ziel beim Ziehen einer Session.
+#[derive(Clone, Debug, PartialEq)]
+enum DropTarget { Pinned, Folder(PathBuf), NoFolder }
+
+/// Was das Ablegen einer Session auf einem Ziel auslöst (leer = sie liegt schon dort).
+fn drop_actions(s: &SessionItem, target: &DropTarget) -> Vec<SidebarAction> {
+    let mut a = Vec::new();
+    if *target == DropTarget::Pinned {
+        if !s.pinned { a.push(SidebarAction::Pin(s.id.clone(), true)); }
+        return a;
+    }
+    if s.pinned { a.push(SidebarAction::Pin(s.id.clone(), false)); }
+    match target {
+        DropTarget::Folder(d) if !s.in_folder(d) => a.push(if same_path(d, &s.cwd) { SidebarAction::ResetFolder(s.id.clone()) } else { SidebarAction::MoveToFolder(s.id.clone(), Some(d.clone())) }),
+        DropTarget::NoFolder if s.folder.is_some() => a.push(SidebarAction::MoveToFolder(s.id.clone(), None)),
+        _ => {}
+    }
+    a
 }
 
 #[derive(Default)]
@@ -89,6 +118,9 @@ pub struct SidebarState {
     open_projects: std::collections::HashMap<PathBuf, bool>,
     /// Projekte, bei denen alle Sessions statt der neuesten gezeigt werden.
     show_all: std::collections::HashSet<PathBuf>,
+    /// ID der gerade gezogenen Session und die Ablageflächen dieses Frames.
+    dragging: Option<String>,
+    drop_zones: Vec<(Rect, DropTarget)>,
 }
 
 pub struct SidebarInput<'a> {
@@ -217,7 +249,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
             });
         }
         ui.add_space(2.0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        st.drop_zones.clear();
+        let list_area = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if st.dragging.is_some() { drag_scroll(ui); }
             if st.show_archive {
                 let mut list: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| s.archived).collect();
                 list.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
@@ -228,8 +262,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
             let mut pinned: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| s.pinned && !s.archived).collect();
             pinned.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
             if !pinned.is_empty() {
+                let top = ui.cursor().min;
                 section_label(ui, t("Angeheftet", "Pinned"));
                 for s in &pinned { session_row(ui, st, s, inp.active == Some(s.id.as_str()), inp.code_mode, 0.0, &mut actions); }
+                st.drop_zones.push((Rect::from_min_max(top, pos2(ui.max_rect().max.x, ui.cursor().min.y)), DropTarget::Pinned));
                 ui.add_space(8.0);
             }
             if inp.code_mode {
@@ -259,7 +295,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput) -> Vec
                     st.show_archive = true;
                 }
             }
-        });
+        }).inner_rect;
+        finish_drag(ui, st, inp, list_area, &mut actions);
     });
     actions
 }
@@ -346,10 +383,73 @@ fn section_label(ui: &mut egui::Ui, label: &str) {
     ui.add_space(2.0);
 }
 
+/// Beim Ziehen am oberen oder unteren Rand der Liste weiterscrollen.
+fn drag_scroll(ui: &mut egui::Ui) {
+    let clip = ui.clip_rect();
+    let Some(pp) = ui.ctx().pointer_latest_pos() else { return };
+    if !clip.contains(pp) { return; }
+    let dy = if pp.y < clip.min.y + 28.0 { 7.0 } else if pp.y > clip.max.y - 28.0 { -7.0 } else { return };
+    ui.scroll_with_delta(vec2(0.0, dy));
+    ui.ctx().request_repaint();
+}
+
+/// Ziel unter dem Zeiger: Ordner oder „Angeheftet“, sonst (in der Liste) „ohne Ordner“. Außerhalb der Liste: kein Ziel.
+fn drop_target(zones: &[(Rect, DropTarget)], area: Rect, pp: egui::Pos2) -> Option<(Rect, DropTarget)> {
+    if !area.contains(pp) { return None; }
+    Some(zones.iter().find(|(r, _)| r.contains(pp)).cloned().unwrap_or((area, DropTarget::NoFolder)))
+}
+
+/// Gezogene Session: Ziel hervorheben, Titel am Zeiger zeigen, beim Loslassen verschieben.
+fn finish_drag(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, area: Rect, actions: &mut Vec<SidebarAction>) {
+    let Some(id) = st.dragging.clone() else { return };
+    let down = ui.input(|i| i.pointer.primary_down());
+    let hit = ui.ctx().pointer_latest_pos().map(|pp| (pp, drop_target(&st.drop_zones, area, pp)));
+    let (Some(s), Some((pp, target))) = (inp.sessions.iter().find(|s| s.id == id), hit) else { st.dragging = None; return };
+    let planned = target.as_ref().map(|(_, tg)| drop_actions(s, tg)).unwrap_or_default();
+    if !down {
+        actions.extend(planned);
+        st.dragging = None;
+        return;
+    }
+    let p = pal_ui(ui);
+    let label = match &target {
+        Some((_, tg)) if !planned.is_empty() => match tg {
+            DropTarget::Pinned => format!("→ {}", t("Anheften", "Pin")),
+            DropTarget::Folder(d) => format!("→ {}", project_name(d)),
+            DropTarget::NoFolder => format!("→ {}", t("Ohne Ordner", "No folder")),
+        },
+        _ => String::new(),
+    };
+    if let (Some((r, _)), false) = (&target, planned.is_empty()) {
+        let r = r.intersect(area).shrink(1.0);
+        ui.painter().rect_filled(r, 8, p.accent.gamma_multiply(0.10));
+        ui.painter().rect_stroke(r, 8, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+    }
+    // Kärtchen am Zeiger, über allem anderen
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("session_drag")));
+    let title = painter.layout_no_wrap(clip(display_title(&s.title), 28), FontId::proportional(13.0), p.text);
+    let sub = painter.layout_no_wrap(label.clone(), FontId::proportional(11.5), p.accent);
+    let h = if label.is_empty() { 28.0 } else { 44.0 };
+    let card = Rect::from_min_size(pp + vec2(12.0, 8.0), vec2(title.size().x.max(sub.size().x) + 20.0, h));
+    painter.rect_filled(card, 8, p.card_hover);
+    painter.rect_stroke(card, 8, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    painter.galley(card.min + vec2(10.0, 6.0), title, p.text);
+    if !label.is_empty() { painter.galley(card.min + vec2(10.0, 24.0), sub, p.accent); }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+}
+
 /// Projekte wie in der Claude Code App: aufklappbare Ordner mit ihren Sessions.
 /// Reihenfolge: aktuelles Projekt, dann nach letzter Aktivität; zuletzt geöffnete Ordner ohne Sessions am Ende.
 fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, in_scope: &[&SessionItem], actions: &mut Vec<SidebarAction>) {
     let p = pal_ui(ui);
+    // Aus einem Ordner herausgezogene Sessions
+    let mut loose: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| !s.archived && !s.pinned && s.folder.is_none()).collect();
+    if !loose.is_empty() {
+        loose.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+        section_label(ui, t("Ohne Ordner", "No folder"));
+        for s in loose { session_row(ui, st, s, inp.active == Some(s.id.as_str()), true, 0.0, actions); }
+        ui.add_space(8.0);
+    }
     // Kopfzeile mit „+“ zum Öffnen eines Ordners
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     ui.painter().text(pos2(hr.min.x, hr.center().y), Align2::LEFT_CENTER, t("Projekte", "Projects"), FontId::proportional(11.0), p.dim);
@@ -363,10 +463,15 @@ fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, i
     // Projekte sammeln: Sitzungsordner + zuletzt geöffnete Ordner
     let mut projects: Vec<(PathBuf, u64)> = Vec::new();
     for s in in_scope.iter().filter(|s| !s.archived) {
-        match projects.iter_mut().find(|(d, _)| same_path(d, &s.cwd)) {
+        let Some(dir) = &s.folder else { continue };
+        match projects.iter_mut().find(|(d, _)| same_path(d, dir)) {
             Some(e) => e.1 = e.1.max(s.updated_unix),
-            None => projects.push((s.cwd.clone(), s.updated_unix)),
+            None => projects.push((dir.clone(), s.updated_unix)),
         }
+    }
+    // Eigener Projektordner verschobener Sessions bleibt sichtbar, damit man sie zurückziehen kann
+    for s in in_scope.iter().filter(|s| !s.archived && s.moved()) {
+        if !projects.iter().any(|(d, _)| same_path(d, &s.cwd)) { projects.push((s.cwd.clone(), 0)); }
     }
     for d in inp.recent { if !projects.iter().any(|(x, _)| same_path(x, d)) { projects.push((d.clone(), 0)); } }
     let is_cur = |d: &Path| inp.project.is_some_and(|c| same_path(c, d));
@@ -376,9 +481,11 @@ fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, i
         return;
     }
     for (dir, _) in projects {
+        let top = ui.cursor().min;
+        let zone = |ui: &egui::Ui, st: &mut SidebarState| st.drop_zones.push((Rect::from_min_max(top, pos2(ui.max_rect().max.x, ui.cursor().min.y)), DropTarget::Folder(dir.clone())));
         let cur = is_cur(&dir);
         let open = *st.open_projects.get(&dir).unwrap_or(&cur);
-        let mut sessions: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| !s.archived && !s.pinned && same_path(&s.cwd, &dir)).collect();
+        let mut sessions: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| !s.archived && !s.pinned && s.in_folder(&dir)).collect();
         sessions.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
         let running = sessions.iter().any(|s| s.running);
         // Projektzeile: Pfeil, Ordner, Name; beim Darüberfahren „+“ für eine neue Session darin
@@ -414,15 +521,16 @@ fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, i
             if ui.button(t("＋  Neue Session", "＋  New session")).clicked() { actions.push(SidebarAction::NewSessionIn(dir.clone())); ui.close(); }
             if ui.button(t("📂  Als aktuelles Projekt wählen", "📂  Make current project")).clicked() { actions.push(SidebarAction::OpenProject(dir.clone())); ui.close(); }
         });
-        if !open { continue; }
+        if !open { zone(ui, st); continue; }
         if sessions.is_empty() {
             ui.label(RichText::new(format!("      {}", t("Noch keine Sessions", "No sessions yet"))).color(p.dim).size(12.0));
+            zone(ui, st);
             continue;
         }
         let all = st.show_all.contains(&dir);
         let limit = if all { usize::MAX } else { 5 };
         for s in sessions.iter().take(limit) {
-            session_row(ui, st, s, inp.active == Some(s.id.as_str()), false, 16.0, actions);
+            session_row(ui, st, s, inp.active == Some(s.id.as_str()), s.moved(), 16.0, actions);
         }
         if sessions.len() > 5 {
             let label = if all { t("Weniger anzeigen", "Show less").to_string() } else { format!("{} ({})", t("Alle anzeigen", "Show all"), sessions.len()) };
@@ -431,6 +539,7 @@ fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, i
                 if all { st.show_all.remove(&dir); } else { st.show_all.insert(dir.clone()); }
             }
         }
+        zone(ui, st);
         ui.add_space(4.0);
     }
 }
@@ -452,7 +561,10 @@ fn session_row(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, select
         }
     }
     let h = if indent > 0.0 { 38.0 } else { 44.0 };
-    let (full, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    // Sessions im Code-Modus lassen sich in andere Ordner ziehen
+    let can_drag = !s.chat_only && !s.archived;
+    let (full, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), if can_drag { Sense::click_and_drag() } else { Sense::click() });
+    if can_drag && resp.drag_started_by(egui::PointerButton::Primary) { st.dragging = Some(s.id.clone()); }
     let rect = egui::Rect::from_min_max(pos2(full.min.x + indent, full.min.y), full.max);
     // Knöpfe beim Darüberfahren: Anheften und ⋯ (Menü wie beim Rechtsklick)
     let dots_rect = egui::Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(24.0, 24.0));
@@ -511,6 +623,14 @@ fn row_menu(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, actions: 
         st.renaming = Some((id.clone(), s.title.clone()));
         ui.close();
     }
+    if !s.chat_only && !s.archived {
+        if s.folder.is_some() && ui.button(t("📤  Aus Ordner entfernen", "📤  Remove from folder")).clicked() {
+            actions.push(SidebarAction::MoveToFolder(id.clone(), None)); ui.close();
+        }
+        if s.moved() && ui.button(format!("↩  {} {}", t("Zurück nach", "Back to"), clip(&project_name(&s.cwd), 18))).clicked() {
+            actions.push(SidebarAction::ResetFolder(id.clone())); ui.close();
+        }
+    }
     let arch = if s.archived { t("↩  Wiederherstellen", "↩  Unarchive") } else { t("🗄  Archivieren", "🗄  Archive") };
     if ui.button(arch).clicked() { actions.push(SidebarAction::Archive(id.clone(), !s.archived)); ui.close(); }
     ui.separator();
@@ -527,7 +647,84 @@ fn row_menu(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, actions: 
 
 #[cfg(test)]
 mod tests {
-    use super::DateGroup;
+    use super::*;
+
+    #[test]
+    fn dropping_moves_between_folders() {
+        let home = PathBuf::from("C:\\proj\\a");
+        let other = PathBuf::from("C:\\proj\\b");
+        let mut s = SessionItem { id: "x".into(), title: String::new(), cwd: home.clone(), folder: Some(home.clone()), updated_unix: 0, running: false, tokens: 0, chat_only: false, pinned: false, archived: false };
+        assert!(drop_actions(&s, &DropTarget::Folder(home.clone())).is_empty());
+        assert_eq!(drop_actions(&s, &DropTarget::NoFolder), [SidebarAction::MoveToFolder("x".into(), None)]);
+        assert_eq!(drop_actions(&s, &DropTarget::Folder(other.clone())), [SidebarAction::MoveToFolder("x".into(), Some(other))]);
+        assert_eq!(drop_actions(&s, &DropTarget::Pinned), [SidebarAction::Pin("x".into(), true)]);
+        s.folder = None;
+        assert!(s.moved());
+        assert_eq!(drop_actions(&s, &DropTarget::Folder(home.clone())), [SidebarAction::ResetFolder("x".into())]);
+        s.pinned = true;
+        assert_eq!(drop_actions(&s, &DropTarget::NoFolder), [SidebarAction::Pin("x".into(), false)]);
+    }
+
+    /// Zeichnet die echte Seitenleiste ohne Fenster und zieht mit der Maus von a nach b.
+    fn drag(sessions: &[SessionItem], find: &str, to: impl Fn(&SidebarState) -> egui::Pos2) -> Vec<SidebarAction> {
+        let ctx = egui::Context::default();
+        let mut st = SidebarState::default();
+        let project = PathBuf::from("C:\\proj\\a");
+        let mut time = 0.0;
+        let mut frame = |st: &mut SidebarState, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 800.0))), time: Some(time), events, ..Default::default() };
+            let mut out = vec![];
+            let full = ctx.run_ui(raw, |ui| {
+                let inp = SidebarInput { sessions, active: None, code_mode: true, project: Some(&project), recent: &[], maximized: false, limits: &[] };
+                out.extend(show(ui, st, &inp));
+            });
+            // Position der gesuchten Zeile aus dem gezeichneten Text
+            let at = full.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == find => Some(t.pos + vec2(5.0, 5.0)),
+                _ => None,
+            });
+            (out, at)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(&mut st, vec![]);
+        let from = frame(&mut st, vec![]).1.expect("row visible");
+        let to = to(&st);
+        frame(&mut st, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut st, vec![button(from, true)]);
+        for i in 1..=5 { frame(&mut st, vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 5.0))]); }
+        assert!(st.dragging.is_some(), "drag did not start");
+        let mut a = frame(&mut st, vec![button(to, false)]).0;
+        a.extend(frame(&mut st, vec![]).0);
+        assert!(st.dragging.is_none());
+        a
+    }
+
+    #[test]
+    fn drag_session_with_the_mouse() {
+        let (a, b) = (PathBuf::from("C:\\proj\\a"), PathBuf::from("C:\\proj\\b"));
+        let item = |id: &str, dir: &PathBuf| SessionItem { id: id.into(), title: format!("chat {id}"), cwd: dir.clone(), folder: Some(dir.clone()), updated_unix: 1, running: false, tokens: 0, chat_only: false, pinned: false, archived: false };
+        let list = [item("one", &a), item("two", &b)];
+        let zone = |d: PathBuf| move |st: &SidebarState| st.drop_zones.iter().find(|z| z.1 == DropTarget::Folder(d.clone())).expect("folder").0;
+        // in einen anderen Ordner
+        let z = zone(b.clone());
+        assert_eq!(drag(&list, "chat one", |st| z(st).center()), [SidebarAction::MoveToFolder("one".into(), Some(b.clone()))]);
+        // aus dem Ordner heraus: auf die Überschrift „Projekte“ oberhalb der Ordner
+        let z = zone(a.clone());
+        assert_eq!(drag(&list, "chat one", |st| z(st).center_top() - vec2(0.0, 10.0)), [SidebarAction::MoveToFolder("one".into(), None)]);
+        // außerhalb der Liste losgelassen: nichts passiert
+        assert!(drag(&list, "chat one", |_| pos2(100.0, 20.0)).is_empty());
+    }
+
+    #[test]
+    fn drop_target_by_position() {
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 200.0));
+        let f = DropTarget::Folder(PathBuf::from("a"));
+        let zones = [(Rect::from_min_max(pos2(0.0, 50.0), pos2(100.0, 80.0)), f.clone())];
+        assert_eq!(drop_target(&zones, area, pos2(10.0, 60.0)).map(|x| x.1), Some(f));
+        assert_eq!(drop_target(&zones, area, pos2(10.0, 20.0)).map(|x| x.1), Some(DropTarget::NoFolder));
+        assert_eq!(drop_target(&zones, area, pos2(300.0, 60.0)), None);
+    }
 
     #[test]
     fn date_groups_use_local_days() {
@@ -551,3 +748,4 @@ mod tests {
 // change 006 - Datumsgruppen Heute Gestern 7 und 30 Tage Aelter, Anheften, Archiv, klickbares Drei-Punkte-Menue
 // change 007 - Footer: nur noch eine Trennlinie - Panel-Separator abgeschaltet
 // change 008 - Projekte wie in der Claude Code App: aufklappbare Projektordner mit Sessions, Plus fuer neue Session, Anheften-Knopf an jeder Zeile
+// change 009 - Sessions per Drag and Drop in andere Ordner, ohne Ordner oder zu den Angehefteten ziehen, dazu Eintraege im Drei-Punkte-Menue

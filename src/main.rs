@@ -394,7 +394,7 @@ impl App {
                 for b in &rec.blocks { if let Block::User(t) | Block::Assistant(t) = b { theme::note_text(t); } }
                 if rec.cli_session_id.is_none() { rec.cli_session_id = Some(id.trim_start_matches("cli:").to_string()); }
                 // CLI-Session lokal weiterführen: eigene ID, damit Speichern/Umbenennen funktioniert (die CLI-Datei bleibt unverändert)
-                if rec.id.starts_with("cli:") { rec.id = uuid::Uuid::new_v4().to_string(); }
+                if rec.id.starts_with("cli:") { rec.id = uuid::Uuid::new_v4().to_string(); self.copy_marks(id, &rec.id); }
                 if !rec.cfg.chat_only && sidebar::same_path(&rec.cfg.cwd, &settings::base_dir().join("chat")) { rec.cfg.chat_only = true; }
                 // alte Chat-Sessions liefen im Plan-Modus: auf Manuell + gesperrte Schreib-Tools umstellen
                 if rec.cfg.chat_only && rec.cfg.disallowed_tools.is_empty() {
@@ -487,6 +487,7 @@ impl App {
                 Ok(mut rec) => {
                     rec.id = uuid::Uuid::new_v4().to_string();
                     rec.title = title.trim().to_string();
+                    self.copy_marks(id, &rec.id);
                     if let Err(e) = self.store.save(&rec) { self.toasts.error(&ctx, format!("{}: {e}", t("Umbenennen fehlgeschlagen", "Rename failed"))); }
                 }
                 Err(e) => self.toasts.error(&ctx, format!("{}: {e}", t("Umbenennen fehlgeschlagen", "Rename failed"))),
@@ -495,6 +496,16 @@ impl App {
             self.toasts.error(&ctx, format!("{}: {e}", t("Umbenennen fehlgeschlagen", "Rename failed")));
         }
         self.index_dirty = true;
+    }
+
+    /// CLI-Session bekommt eine lokale ID: Anheftung, Archiv und Ordner übernehmen.
+    fn copy_marks(&mut self, old: &str, new: &str) {
+        let s = &mut self.settings;
+        for list in [&mut s.pinned_sessions, &mut s.archived_sessions] {
+            if list.iter().any(|x| x == old) { list.push(new.to_string()); }
+        }
+        if let Some(f) = s.session_folders.get(old).cloned() { s.session_folders.insert(new.to_string(), f); }
+        self.settings_dirty = true;
     }
 
     /// Session löschen. CLI-Sessions werden nur ausgeblendet (die Datei der CLI bleibt).
@@ -509,6 +520,7 @@ impl App {
             let key = format!("cli:{c}");
             if !self.settings.hidden_sessions.contains(&key) { self.settings.hidden_sessions.push(key); self.settings_dirty = true; }
         }
+        if self.settings.session_folders.remove(id).is_some() { self.settings_dirty = true; }
         self.index_dirty = true;
         if let Some(i) = self.live_index(id) { self.restart(i); self.live.remove(i); self.active = None; }
         if self.active.is_none() { self.switch_context(); }
@@ -1000,6 +1012,7 @@ impl App {
         }
         self.settings.pinned_sessions.clear();
         self.settings.archived_sessions.clear();
+        self.settings.session_folders.clear();
         self.settings_dirty = true;
         self.live.clear();
         self.active = None;
@@ -1461,15 +1474,16 @@ impl eframe::App for App {
         let chat_dir = settings::base_dir().join("chat");
         let mut items: Vec<sidebar::SessionItem> = self.index.iter()
             .filter(|e| self.live_index(&e.id).is_none())
-            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only || sidebar::same_path(&e.cwd, &chat_dir), pinned: false, archived: false })
+            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), folder: Some(e.cwd.clone()), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only || sidebar::same_path(&e.cwd, &chat_dir), pinned: false, archived: false })
             .collect();
         for l in &self.live {
             if l.rec.blocks.is_empty() && !l.running { continue; }
-            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), cwd: l.rec.cfg.cwd.clone(), updated_unix: l.rec.updated_unix, running: l.running, tokens: l.rec.tokens_in + l.rec.tokens_out, chat_only: l.rec.cfg.chat_only, pinned: false, archived: false });
+            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), cwd: l.rec.cfg.cwd.clone(), folder: Some(l.rec.cfg.cwd.clone()), updated_unix: l.rec.updated_unix, running: l.running, tokens: l.rec.tokens_in + l.rec.tokens_out, chat_only: l.rec.cfg.chat_only, pinned: false, archived: false });
         }
         for it in items.iter_mut() {
             it.pinned = self.settings.pinned_sessions.contains(&it.id);
             it.archived = self.settings.archived_sessions.contains(&it.id);
+            if let Some(f) = self.settings.session_folders.get(&it.id) { it.folder = f.clone(); }
         }
         let total_tokens: u64 = items.iter().map(|i| i.tokens).sum();
         let active_id = self.active.and_then(|i| self.live.get(i)).map(|l| l.rec.id.clone());
@@ -1557,6 +1571,8 @@ impl eframe::App for App {
                     if on { self.settings.archived_sessions.push(id); }
                     self.settings_dirty = true;
                 }
+                sidebar::SidebarAction::MoveToFolder(id, dir) => { self.settings.session_folders.insert(id, dir); self.settings_dirty = true; }
+                sidebar::SidebarAction::ResetFolder(id) => { self.settings.session_folders.remove(&id); self.settings_dirty = true; }
                 sidebar::SidebarAction::SwitchView(v) => { self.side.view = v; if v == sidebar::View::Git { self.refresh_git(); } }
                 sidebar::SidebarAction::SetCodeMode(m) => { self.settings.code_mode = m; self.settings_dirty = true; self.switch_context(); }
                 sidebar::SidebarAction::PickProject => pick = true,
@@ -2020,3 +2036,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 037 - Projekte und Anheften: neue Session in einem Projekt, Chat-Ordner-Sessions als Chats
 // change 038 - Performance: OpenGL-Renderer mit DX12-Fallback, keine System-Schriftsuche, CJK-Schriften bei Bedarf, Codex/Antigravity beim Start nur im PATH suchen, CLI-Verlauf mit Cache, seltener im Hintergrund
 // change 039 - Tabs verschieben, Strg+1 bis 9, offene Tabs beim Start wiederherstellen, Update-Pruefung beim Start und Update in der App, Kindprozesse im Job-Objekt
+// change 040 - Sessions in der Seitenleiste in Ordner verschieben, Anheftung und Ordner bleiben beim Oeffnen einer CLI-Session erhalten

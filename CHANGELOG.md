@@ -7,6 +7,14 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-30
+
+### Added
+- Drag sessions in the sidebar (Code mode): drop one on another project folder to move it there, next to the folders to take it out of its folder, or on Pinned to pin it. The target is highlighted while dragging and the list scrolls at its edges. The same is available in the row menu (Remove from folder, Back to the original folder). Only the place in the sidebar changes; the session keeps working in its original project directory.
+
+### Fixed
+- Pinned or archived Claude CLI sessions keep that state when they are opened or renamed for the first time.
+
 ## [0.3.3] - 2026-12-20
 
 ### Added
