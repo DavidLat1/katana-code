@@ -50,11 +50,19 @@ impl DateGroup {
 impl SessionItem {
     fn in_folder(&self, d: &Path) -> bool { self.folder.as_deref().is_some_and(|f| same_path(f, d)) }
     /// Liegt die Session nicht (mehr) in ihrem eigenen Projektordner?
-    fn moved(&self) -> bool { !self.in_folder(&self.cwd) }
+    fn moved(&self) -> bool {
+        match home_folder(&self.cwd) { Some(h) => !self.in_folder(&h), None => self.folder.is_some() }
+    }
     pub fn project(&self) -> String { project_name(&self.cwd) }
 }
 
+/// Eigener Ordner einer Session in der Seitenleiste (None = ohne Projekt gestartet).
+pub fn home_folder(cwd: &Path) -> Option<PathBuf> {
+    (!crate::store::settings::is_workspace(cwd)).then(|| cwd.to_path_buf())
+}
+
 pub fn project_name(p: &Path) -> String {
+    if crate::store::settings::is_workspace(p) { return t("Ohne Ordner", "No folder").into(); }
     p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
@@ -97,7 +105,7 @@ fn drop_actions(s: &SessionItem, target: &DropTarget) -> Vec<SidebarAction> {
     if s.pinned { a.push(SidebarAction::Pin(s.id.clone(), false)); }
     match target {
         DropTarget::Folder(d) if !s.in_folder(d) => a.push(if same_path(d, &s.cwd) { SidebarAction::ResetFolder(s.id.clone()) } else { SidebarAction::MoveToFolder(s.id.clone(), Some(d.clone())) }),
-        DropTarget::NoFolder if s.folder.is_some() => a.push(SidebarAction::MoveToFolder(s.id.clone(), None)),
+        DropTarget::NoFolder if s.folder.is_some() => a.push(if home_folder(&s.cwd).is_none() { SidebarAction::ResetFolder(s.id.clone()) } else { SidebarAction::MoveToFolder(s.id.clone(), None) }),
         _ => {}
     }
     a
@@ -383,6 +391,31 @@ fn section_label(ui: &mut egui::Ui, label: &str) {
     ui.add_space(2.0);
 }
 
+/// Abschnittsüberschrift mit „+“ rechts; true = „+“ geklickt.
+fn section_header(ui: &mut egui::Ui, label: &str, id: &str, tip: &str, current: bool) -> bool {
+    let p = pal_ui(ui);
+    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    ui.painter().text(pos2(hr.min.x, hr.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), if current { p.text } else { p.dim });
+    let plus_rect = egui::Rect::from_center_size(pos2(hr.max.x - 12.0, hr.center().y), vec2(22.0, 20.0));
+    let plus = ui.interact(plus_rect, ui.scope_id().with(id), Sense::click());
+    if plus.hovered() { ui.painter().rect_filled(plus_rect, 5, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    icons::paint(ui.painter(), Icon::Plus, plus_rect.center(), 12.0, if plus.hovered() { p.text } else { p.dim });
+    let clicked = plus.on_hover_text(tip).clicked();
+    ui.add_space(2.0);
+    clicked
+}
+
+/// „Alle anzeigen (n)“ / „Weniger anzeigen“ unter einer gekürzten Liste.
+fn show_more(ui: &mut egui::Ui, st: &mut SidebarState, key: &Path, n: usize, indent: f32) {
+    let p = pal_ui(ui);
+    let all = st.show_all.contains(key);
+    let label = if all { t("Weniger anzeigen", "Show less").to_string() } else { format!("{} ({n})", t("Alle anzeigen", "Show all")) };
+    let r = ui.horizontal(|ui| { ui.add_space(indent); ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.dim)).sense(Sense::click())) }).inner;
+    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if all { st.show_all.remove(key); } else { st.show_all.insert(key.to_path_buf()); }
+    }
+}
+
 /// Beim Ziehen am oberen oder unteren Rand der Liste weiterscrollen.
 fn drag_scroll(ui: &mut egui::Ui) {
     let clip = ui.clip_rect();
@@ -396,7 +429,8 @@ fn drag_scroll(ui: &mut egui::Ui) {
 /// Ziel unter dem Zeiger: Ordner oder „Angeheftet“, sonst (in der Liste) „ohne Ordner“. Außerhalb der Liste: kein Ziel.
 fn drop_target(zones: &[(Rect, DropTarget)], area: Rect, pp: egui::Pos2) -> Option<(Rect, DropTarget)> {
     if !area.contains(pp) { return None; }
-    Some(zones.iter().find(|(r, _)| r.contains(pp)).cloned().unwrap_or((area, DropTarget::NoFolder)))
+    let hit = zones.iter().find(|(r, _)| r.contains(pp)).or_else(|| zones.iter().find(|(_, t)| *t == DropTarget::NoFolder));
+    Some(hit.cloned().unwrap_or((area, DropTarget::NoFolder)))
 }
 
 /// Gezogene Session: Ziel hervorheben, Titel am Zeiger zeigen, beim Loslassen verschieben.
@@ -422,8 +456,10 @@ fn finish_drag(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, are
     };
     if let (Some((r, _)), false) = (&target, planned.is_empty()) {
         let r = r.intersect(area).shrink(1.0);
-        ui.painter().rect_filled(r, 8, p.accent.gamma_multiply(0.10));
-        ui.painter().rect_stroke(r, 8, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+        if r.is_positive() {
+            ui.painter().rect_filled(r, 8, p.accent.gamma_multiply(0.10));
+            ui.painter().rect_stroke(r, 8, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+        }
     }
     // Kärtchen am Zeiger, über allem anderen
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("session_drag")));
@@ -442,23 +478,21 @@ fn finish_drag(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, are
 /// Reihenfolge: aktuelles Projekt, dann nach letzter Aktivität; zuletzt geöffnete Ordner ohne Sessions am Ende.
 fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, in_scope: &[&SessionItem], actions: &mut Vec<SidebarAction>) {
     let p = pal_ui(ui);
-    // Aus einem Ordner herausgezogene Sessions
-    let mut loose: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| !s.archived && !s.pinned && s.folder.is_none()).collect();
-    if !loose.is_empty() {
-        loose.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
-        section_label(ui, t("Ohne Ordner", "No folder"));
-        for s in loose { session_row(ui, st, s, inp.active == Some(s.id.as_str()), true, 0.0, actions); }
-        ui.add_space(8.0);
+    // Ohne Ordner: immer sichtbar, „+“ startet dort eine Session; dazu aus Ordnern herausgezogene Sessions
+    let workspace = crate::store::settings::workspace_dir();
+    let top = ui.cursor().min;
+    if section_header(ui, t("Ohne Ordner", "No folder"), "loose_new", t("Neue Session ohne Ordner", "New session without a folder"), inp.project.is_some_and(|d| same_path(d, &workspace))) {
+        actions.push(SidebarAction::NewSessionIn(workspace.clone()));
     }
+    let mut loose: Vec<&SessionItem> = in_scope.iter().copied().filter(|s| !s.archived && !s.pinned && s.folder.is_none()).collect();
+    loose.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+    let limit = if st.show_all.contains(&workspace) { usize::MAX } else { 5 };
+    for s in loose.iter().take(limit) { session_row(ui, st, s, inp.active == Some(s.id.as_str()), s.moved(), 0.0, actions); }
+    if loose.len() > 5 { show_more(ui, st, &workspace, loose.len(), 10.0); }
+    st.drop_zones.push((Rect::from_min_max(top, pos2(ui.max_rect().max.x, ui.cursor().min.y)), DropTarget::NoFolder));
+    ui.add_space(8.0);
     // Kopfzeile mit „+“ zum Öffnen eines Ordners
-    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-    ui.painter().text(pos2(hr.min.x, hr.center().y), Align2::LEFT_CENTER, t("Projekte", "Projects"), FontId::proportional(11.0), p.dim);
-    let plus_rect = egui::Rect::from_center_size(pos2(hr.max.x - 12.0, hr.center().y), vec2(22.0, 20.0));
-    let plus = ui.interact(plus_rect, ui.scope_id().with("proj_add"), Sense::click());
-    if plus.hovered() { ui.painter().rect_filled(plus_rect, 5, p.card_hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    icons::paint(ui.painter(), Icon::Plus, plus_rect.center(), 12.0, if plus.hovered() { p.text } else { p.dim });
-    if plus.on_hover_text(t("Ordner öffnen … (Strg+O)", "Open folder … (Ctrl+O)")).clicked() { actions.push(SidebarAction::PickProject); }
-    ui.add_space(2.0);
+    if section_header(ui, t("Projekte", "Projects"), "proj_add", t("Ordner öffnen … (Strg+O)", "Open folder … (Ctrl+O)"), false) { actions.push(SidebarAction::PickProject); }
 
     // Projekte sammeln: Sitzungsordner + zuletzt geöffnete Ordner
     let mut projects: Vec<(PathBuf, u64)> = Vec::new();
@@ -471,7 +505,8 @@ fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, i
     }
     // Eigener Projektordner verschobener Sessions bleibt sichtbar, damit man sie zurückziehen kann
     for s in in_scope.iter().filter(|s| !s.archived && s.moved()) {
-        if !projects.iter().any(|(d, _)| same_path(d, &s.cwd)) { projects.push((s.cwd.clone(), 0)); }
+        let Some(home) = home_folder(&s.cwd) else { continue };
+        if !projects.iter().any(|(d, _)| same_path(d, &home)) { projects.push((home, 0)); }
     }
     for d in inp.recent { if !projects.iter().any(|(x, _)| same_path(x, d)) { projects.push((d.clone(), 0)); } }
     let is_cur = |d: &Path| inp.project.is_some_and(|c| same_path(c, d));
@@ -527,18 +562,11 @@ fn projects_list(ui: &mut egui::Ui, st: &mut SidebarState, inp: &SidebarInput, i
             zone(ui, st);
             continue;
         }
-        let all = st.show_all.contains(&dir);
-        let limit = if all { usize::MAX } else { 5 };
+        let limit = if st.show_all.contains(&dir) { usize::MAX } else { 5 };
         for s in sessions.iter().take(limit) {
             session_row(ui, st, s, inp.active == Some(s.id.as_str()), s.moved(), 16.0, actions);
         }
-        if sessions.len() > 5 {
-            let label = if all { t("Weniger anzeigen", "Show less").to_string() } else { format!("{} ({})", t("Alle anzeigen", "Show all"), sessions.len()) };
-            let r = ui.horizontal(|ui| { ui.add_space(26.0); ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.dim)).sense(Sense::click())) }).inner;
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                if all { st.show_all.remove(&dir); } else { st.show_all.insert(dir.clone()); }
-            }
-        }
+        if sessions.len() > 5 { show_more(ui, st, &dir, sessions.len(), 26.0); }
         zone(ui, st);
         ui.add_space(4.0);
     }
@@ -624,7 +652,7 @@ fn row_menu(ui: &mut egui::Ui, st: &mut SidebarState, s: &SessionItem, actions: 
         ui.close();
     }
     if !s.chat_only && !s.archived {
-        if s.folder.is_some() && ui.button(t("📤  Aus Ordner entfernen", "📤  Remove from folder")).clicked() {
+        if s.folder.is_some() && home_folder(&s.cwd).is_some() && ui.button(t("📤  Aus Ordner entfernen", "📤  Remove from folder")).clicked() {
             actions.push(SidebarAction::MoveToFolder(id.clone(), None)); ui.close();
         }
         if s.moved() && ui.button(format!("↩  {} {}", t("Zurück nach", "Back to"), clip(&project_name(&s.cwd), 18))).clicked() {
@@ -663,6 +691,41 @@ mod tests {
         assert_eq!(drop_actions(&s, &DropTarget::Folder(home.clone())), [SidebarAction::ResetFolder("x".into())]);
         s.pinned = true;
         assert_eq!(drop_actions(&s, &DropTarget::NoFolder), [SidebarAction::Pin("x".into(), false)]);
+        // ohne Ordner gestartet: „Ohne Ordner“ ist der eigene Platz
+        let mut w = SessionItem { cwd: crate::store::settings::workspace_dir(), folder: None, pinned: false, ..s };
+        assert_eq!(home_folder(&w.cwd), None);
+        assert!(!w.moved());
+        assert!(drop_actions(&w, &DropTarget::NoFolder).is_empty());
+        w.folder = Some(home);
+        assert!(w.moved());
+        assert_eq!(drop_actions(&w, &DropTarget::NoFolder), [SidebarAction::ResetFolder("x".into())]);
+    }
+
+    /// „Ohne Ordner“ steht auch ohne Sessions da, das „+“ startet dort eine Session.
+    #[test]
+    fn plus_without_folder_starts_a_session() {
+        let ctx = egui::Context::default();
+        let mut st = SidebarState::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 800.0))), time: Some(time), events, ..Default::default() };
+            let mut out = vec![];
+            let mut full = ctx.run_ui(raw, |ui| {
+                out.extend(show(ui, &mut st, &SidebarInput { sessions: &[], active: None, code_mode: true, project: None, recent: &[], maximized: false, limits: &[] }));
+            });
+            full.textures_delta.clear();
+            let zone = st.drop_zones.iter().find(|z| z.1 == DropTarget::NoFolder).expect("section visible").0;
+            (out, zone)
+        };
+        frame(vec![]);
+        let zone = frame(vec![]).1;
+        let pos = pos2(zone.max.x - 12.0, zone.min.y + 10.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let mut a = frame(vec![button(true)]).0;
+        a.extend(frame(vec![button(false)]).0);
+        assert_eq!(a, [SidebarAction::NewSessionIn(crate::store::settings::workspace_dir())]);
     }
 
     /// Zeichnet die echte Seitenleiste ohne Fenster und zieht mit der Maus von a nach b.
@@ -751,3 +814,4 @@ mod tests {
 // change 008 - Projekte wie in der Claude Code App: aufklappbare Projektordner mit Sessions, Plus fuer neue Session, Anheften-Knopf an jeder Zeile
 // change 009 - Sessions per Drag and Drop in andere Ordner, ohne Ordner oder zu den Angehefteten ziehen, dazu Eintraege im Drei-Punkte-Menue
 // change 010 - Test: Texturdaten nach jedem Bild leeren, sonst bricht der Debug-Build von egui ab
+// change 011 - Ohne Ordner ist immer sichtbar und hat ein Plus fuer neue Code-Sessions ohne Projekt

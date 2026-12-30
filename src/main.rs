@@ -263,7 +263,11 @@ impl App {
             .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
     }
 
-    fn project(&self) -> Option<PathBuf> { self.settings.recent_projects.first().cloned() }
+    /// Aktueller Projektordner; ohne Projekt das neutrale Arbeitsverzeichnis.
+    fn project(&self) -> Option<PathBuf> {
+        if self.settings.no_project { return Some(settings::workspace_dir()); }
+        self.settings.recent_projects.first().cloned()
+    }
 
     fn chat_dir() -> PathBuf {
         let d = settings::base_dir().join("chat");
@@ -336,6 +340,7 @@ impl App {
         let cwd = if chat { Self::chat_dir() } else { self.project().or_else(|| std::env::current_dir().ok()).unwrap_or_default() };
         self.side.view = sidebar::View::Chat;
         self.git.status = None;
+        if settings::is_workspace(&cwd) { let _ = std::fs::create_dir_all(&cwd); }
         // Reuse an idle empty session of the same context instead of piling up blank ones.
         if let Some(i) = self.live.iter().position(|l| l.rec.blocks.is_empty() && l.handle.is_none() && l.rec.cfg.chat_only == chat && sidebar::same_path(&l.rec.cfg.cwd, &cwd)) {
             self.active = Some(i);
@@ -360,6 +365,15 @@ impl App {
         self.settings_dirty = true;
         self.git.status = None; self.git.diff.clear();
         self.switch_context();
+    }
+
+    /// Neue Session direkt in diesem Ordner starten (ohne vorher eine alte Session von dort zu öffnen).
+    fn new_session_in(&mut self, dir: PathBuf) {
+        self.settings.add_recent_project(&dir);
+        self.settings.code_mode = true;
+        self.settings_dirty = true;
+        self.git.diff.clear();
+        self.new_session();
     }
 
     fn pick_project(&mut self) {
@@ -527,6 +541,7 @@ impl App {
     }
 
     fn start_backend(&mut self, idx: usize) -> Result<(), String> {
+        if settings::is_workspace(&self.live[idx].rec.cfg.cwd) { let _ = std::fs::create_dir_all(&self.live[idx].rec.cfg.cwd); }
         let repaint: RepaintFn = { let c = self.ctx.clone(); Arc::new(move || c.request_repaint()) };
         let custom_url = self.settings.custom_provider_url.clone();
         let l = &mut self.live[idx];
@@ -1474,11 +1489,11 @@ impl eframe::App for App {
         let chat_dir = settings::base_dir().join("chat");
         let mut items: Vec<sidebar::SessionItem> = self.index.iter()
             .filter(|e| self.live_index(&e.id).is_none())
-            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), folder: Some(e.cwd.clone()), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only || sidebar::same_path(&e.cwd, &chat_dir), pinned: false, archived: false })
+            .map(|e| sidebar::SessionItem { id: e.id.clone(), title: e.title.clone(), cwd: e.cwd.clone(), folder: sidebar::home_folder(&e.cwd), updated_unix: e.updated_unix, running: false, tokens: e.tokens, chat_only: e.chat_only || sidebar::same_path(&e.cwd, &chat_dir), pinned: false, archived: false })
             .collect();
         for l in &self.live {
             if l.rec.blocks.is_empty() && !l.running { continue; }
-            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), cwd: l.rec.cfg.cwd.clone(), folder: Some(l.rec.cfg.cwd.clone()), updated_unix: l.rec.updated_unix, running: l.running, tokens: l.rec.tokens_in + l.rec.tokens_out, chat_only: l.rec.cfg.chat_only, pinned: false, archived: false });
+            items.push(sidebar::SessionItem { id: l.rec.id.clone(), title: l.rec.title.clone(), cwd: l.rec.cfg.cwd.clone(), folder: sidebar::home_folder(&l.rec.cfg.cwd), updated_unix: l.rec.updated_unix, running: l.running, tokens: l.rec.tokens_in + l.rec.tokens_out, chat_only: l.rec.cfg.chat_only, pinned: false, archived: false });
         }
         for it in items.iter_mut() {
             it.pinned = self.settings.pinned_sessions.contains(&it.id);
@@ -1577,7 +1592,7 @@ impl eframe::App for App {
                 sidebar::SidebarAction::SetCodeMode(m) => { self.settings.code_mode = m; self.settings_dirty = true; self.switch_context(); }
                 sidebar::SidebarAction::PickProject => pick = true,
                 sidebar::SidebarAction::OpenProject(d) => self.set_project(d),
-                sidebar::SidebarAction::NewSessionIn(d) => { self.set_project(d); self.new_session(); }
+                sidebar::SidebarAction::NewSessionIn(d) => self.new_session_in(d),
                 sidebar::SidebarAction::ToggleSidebar => { self.settings.sidebar_open = !self.settings.sidebar_open; self.settings_dirty = true; }
             }
         }
@@ -2037,3 +2052,4 @@ fn transcript(blocks: &[Block]) -> String {
 // change 038 - Performance: OpenGL-Renderer mit DX12-Fallback, keine System-Schriftsuche, CJK-Schriften bei Bedarf, Codex/Antigravity beim Start nur im PATH suchen, CLI-Verlauf mit Cache, seltener im Hintergrund
 // change 039 - Tabs verschieben, Strg+1 bis 9, offene Tabs beim Start wiederherstellen, Update-Pruefung beim Start und Update in der App, Kindprozesse im Job-Objekt
 // change 040 - Sessions in der Seitenleiste in Ordner verschieben, Anheftung und Ordner bleiben beim Oeffnen einer CLI-Session erhalten
+// change 041 - Code-Sessions ohne Ordner starten, Plus an einem Projekt oeffnet keine alte Session mehr nebenbei

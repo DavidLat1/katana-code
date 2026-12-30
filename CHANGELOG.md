@@ -7,6 +7,17 @@ Each version heading must be written as `## [X.Y.Z] - YYYY-MM-DD`. The release w
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-30
+
+### Added
+- The No folder section in the sidebar (Code mode) is always visible and has its own + button: start a code session without picking a project first. These sessions run in a neutral folder of the app (`workspace` in the data folder) that never shows up as a project.
+
+### Changed
+- While dragging a session out of its folder, the No folder section is highlighted instead of the whole list.
+
+### Fixed
+- The + button on a project starts a new session right away and no longer opens an older session of that project in an extra tab.
+
 ## [0.3.4] - 2026-12-30
 
 ### Added

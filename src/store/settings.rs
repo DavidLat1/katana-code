@@ -23,6 +23,8 @@ pub struct Settings {
     pub default_backend: BackendKind,
     pub default_permission_mode: PermissionMode,
     pub recent_projects: Vec<PathBuf>,
+    /// Aktuell wird ohne Projektordner gearbeitet (neue Code-Sessions landen unter „Ohne Ordner“).
+    pub no_project: bool,
     pub claude_cli_path: Option<PathBuf>,
     pub window_width: f32,
     pub window_height: f32,
@@ -81,6 +83,7 @@ impl Default for Settings {
             default_backend: BackendKind::Cli,
             default_permission_mode: PermissionMode::Default,
             recent_projects: Vec::new(),
+            no_project: false,
             claude_cli_path: None,
             window_width: 1280.0,
             window_height: 800.0,
@@ -121,6 +124,15 @@ pub fn base_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("KatanaCode")
 }
 
+/// Neutrales Arbeitsverzeichnis für Code-Sessions ohne Projektordner.
+pub fn workspace_dir() -> PathBuf { base_dir().join("workspace") }
+
+pub fn is_workspace(p: &Path) -> bool {
+    static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let d = DIR.get_or_init(|| workspace_dir().to_string_lossy().into_owned());
+    p.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(d)
+}
+
 /// Atomares Schreiben: tmp-Datei im selben Ordner, dann rename.
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -156,7 +168,10 @@ impl Settings {
     }
 
     /// Projekt nach vorn in die Liste der zuletzt genutzten (max. 20, ohne Duplikate).
+    /// Der Ordner für Sessions ohne Projekt kommt nicht in die Liste, er schaltet nur auf „ohne Projekt“ um.
     pub fn add_recent_project(&mut self, p: &Path) {
+        self.no_project = is_workspace(p);
+        if self.no_project { return; }
         self.recent_projects.retain(|x| x != p);
         self.recent_projects.insert(0, p.to_path_buf());
         self.recent_projects.truncate(20);
@@ -237,6 +252,11 @@ mod tests {
         let l = Settings::load_from(&d);
         assert_eq!(l.theme, Theme::Light);
         assert_eq!(l.recent_projects, vec![PathBuf::from("a"), PathBuf::from("b")]);
+        // ohne Projekt: Liste bleibt, nur der Schalter wechselt
+        s.add_recent_project(&workspace_dir());
+        assert!(s.no_project && s.recent_projects == l.recent_projects);
+        s.add_recent_project(Path::new("b"));
+        assert!(!s.no_project);
         // partielle JSON ok
         std::fs::write(d.join("settings.json"), r#"{"font_size": 20.0}"#).unwrap();
         assert_eq!(Settings::load_from(&d).font_size, 20.0);
@@ -258,3 +278,5 @@ mod tests {
 // change 012 - eigene Anbieter-URL und Modell-Cache je Anbieter
 // change 013 - Offene Tabs und aktiver Tab fuer den naechsten Start
 // change 014 - Ordner-Zuordnung verschobener Sessions
+// change 015 - Arbeiten ohne Projektordner: eigenes Arbeitsverzeichnis workspace und Schalter no_project
+// change 016 - Test fuer no_project
